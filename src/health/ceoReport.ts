@@ -160,6 +160,19 @@ function addFailureGroup(
   mappings: CeoIssueMapping[],
   clean: CleanText
 ): void {
+  // An unexpected outcome whose final attempt passed is an unexpected pass, not a failure to map.
+  if (failure.result?.status === "passed") {
+    const existing = groups.get("unexpected:passed");
+    if (existing) existing.count += 1;
+    else groups.set("unexpected:passed", {
+      id: "unexpected:passed",
+      label: "Unexpected passes",
+      impact: "Tests expected to fail passed: {count}.",
+      action: "Review whether the expected failure is still correct.",
+      count: 1,
+    });
+    return;
+  }
   const source = failureText(failure, options, clean);
   const mapping = mappings.find(rule => rule.match.some(term => source.includes(term.toLowerCase())));
   const error = failure.result?.errors?.[0];

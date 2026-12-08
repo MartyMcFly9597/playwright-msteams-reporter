@@ -65,6 +65,31 @@ describe("CEO health report", () => {
     expect(text).not.toContain("PRIVATE_VALUE");
   });
 
+  it("groups unexpected passes separately instead of applying failure mappings", () => {
+    const suite = { allTests: () => [{
+      id: "login",
+      titlePath: () => ["Employee login failed"],
+      outcome: () => "unexpected",
+      expectedStatus: "failed",
+      results: [{ status: "passed", annotations: [], errors: [] }],
+    }] } as unknown as Suite;
+    const summary = aggregateHealth(suite, compileCategories());
+    const mappings = [{
+      id: "login", match: ["login failed"], label: "Employee sign-in",
+      impact: "Employee booking checks could not sign in: {count}.", action: "Reset the employee account.",
+    }];
+
+    const text = JSON.parse(buildCeoHealthMessage(summary, {}, { status: "failed", duration: 1000, errors: [] }, mappings))
+      .attachments[0].content.body.map((entry: { text: string }) => entry.text).join("\n");
+
+    expect(text).not.toContain("could not sign in");
+    expect(text).not.toContain("Reset the employee account");
+    expect(text).not.toContain("Cause unconfirmed");
+    expect(text).toContain("Unexpected passes \\(1\\)");
+    expect(text).toContain("Tests expected to fail passed: 1.");
+    expect(text).toContain("Next: Review whether the expected failure is still correct.");
+  });
+
   it("limits CEO issue groups by maxTests and reports every omitted group", () => {
     const suite = { allTests: () => [0, 1, 2, 3].map(index => ({
       id: `failure-${index}`,
