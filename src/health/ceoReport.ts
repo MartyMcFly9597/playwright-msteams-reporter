@@ -188,14 +188,12 @@ function addFailureGroup(
 
 function formatIssueGroup(group: IssueGroup): IssueGroup {
   if (group.fallback) {
-    group.label = `Other issue (${group.count})`;
     group.impact = group.impact.startsWith("Observed error:")
       ? group.impact.replace(/^Observed error:/, `Observed error (${group.count} tests):`) + "."
       : `Failure details unavailable for ${group.count} tests.`;
     return group;
   }
   group.impact = group.impact.replace(/\{count\}/g, String(group.count));
-  group.label = `${group.label} (${group.count})`;
   return group;
 }
 
@@ -241,8 +239,14 @@ function overviewEntries(summary: HealthSummary, options: HealthDisplayOptions, 
 function issueEntries(groups: IssueGroup[], totalGroups: number, clean: CleanText): CeoTextBlock[] {
   const entries: CeoTextBlock[] = [];
   for (const group of groups) {
+    const countSuffix = ` \\(${group.count}\\)`;
     entries.push(
-      { type: "TextBlock", text: clean(group.label, 160, true), wrap: true, weight: "Bolder" },
+      {
+        type: "TextBlock",
+        text: `${clean(group.label, Math.max(0, 160 - countSuffix.length), true)}${countSuffix}`,
+        wrap: true,
+        weight: "Bolder",
+      },
       { type: "TextBlock", text: clean(group.impact, 500, true), wrap: true },
     );
     if (group.fallback) entries.push({ type: "TextBlock", text: "Cause unconfirmed.", wrap: true, color: "warning" });
@@ -256,7 +260,10 @@ function issueEntries(groups: IssueGroup[], totalGroups: number, clean: CleanTex
 
 function runnerErrorEntries(context: HealthRunContext, clean: CleanText): CeoTextBlock[] {
   const entries: CeoTextBlock[] = context.errors.slice(0, 2).map(error => ({
-    type: "TextBlock", text: `Runner issue: ${clean(error, 300, true)} (cause unconfirmed).`, wrap: true, color: "attention",
+    type: "TextBlock",
+    text: `Runner issue: ${context.errorsSanitized ? error : clean(error, 300, true)} (cause unconfirmed).`,
+    wrap: true,
+    color: "attention",
   }));
   const totalErrors = context.errors.length + (context.errorsOmitted ?? 0);
   const omittedErrors = Math.max(0, totalErrors - entries.length);
@@ -280,7 +287,7 @@ export function buildCeoHealthMessage(
   const runnerErrors = runnerErrorEntries(context, clean);
   const actions = resultActions(options, webhookUrl);
   const budget = options.maxPayloadBytes ?? 26000;
-  let visibleGroups = groups.length;
+  let visibleGroups = Math.min(groups.length, options.maxTests ?? 5);
   const serialize = (entries: CeoTextBlock[], cardActions: ReturnType<typeof resultActions>) => JSON.stringify({
     type: "message",
     attachments: [{

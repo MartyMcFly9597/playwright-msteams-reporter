@@ -65,6 +65,28 @@ describe("CEO health report", () => {
     expect(text).not.toContain("PRIVATE_VALUE");
   });
 
+  it("limits CEO issue groups by maxTests and reports every omitted group", () => {
+    const suite = { allTests: () => [0, 1, 2, 3].map(index => ({
+      id: `failure-${index}`,
+      titlePath: () => ["Booking", `failure-${index}`],
+      outcome: () => "unexpected",
+      expectedStatus: "passed",
+      results: [{ status: "failed", annotations: [], errors: [{ message: `issue-${index}` }] }],
+    })) } as unknown as Suite;
+    const summary = aggregateHealth(suite, compileCategories());
+    const render = (maxTests: number) => JSON.parse(buildCeoHealthMessage(
+      summary, { maxTests }, { status: "failed", duration: 1000, errors: [] }, [],
+    )).attachments[0].content.body.map((entry: { text: string }) => entry.text).join("\n");
+    const oneGroup = render(1);
+    const noGroups = render(0);
+
+    expect(oneGroup).toContain("Other issue \\(1\\)");
+    expect(oneGroup).not.toContain("Other issue \\(2\\)");
+    expect(oneGroup).toContain("3 additional issue groups omitted");
+    expect(noGroups).not.toContain("Other issue \\(");
+    expect(noGroups).toContain("4 additional issue groups omitted");
+  });
+
   it("keeps configured CEO details within the payload budget", () => {
     const suite = { allTests: () => [0, 1, 2, 3].map(index => ({
       id: `failure-${index}`,
@@ -182,6 +204,28 @@ describe("CEO health report", () => {
     expect(text).not.toContain("private");
   });
 
+  it("preserves the count suffix when a mapping label reaches its maximum length", () => {
+    const suite = { allTests: () => [{
+      id: "mapped",
+      titlePath: () => ["mapped"],
+      outcome: () => "unexpected",
+      expectedStatus: "passed",
+      results: [{ status: "failed", annotations: [], errors: [{ message: "match-rule" }] }],
+    }] } as unknown as Suite;
+    const summary = aggregateHealth(suite, compileCategories());
+    const body = buildCeoHealthMessage(summary, {}, {
+      status: "failed", duration: 1000, errors: [],
+    }, [{
+      id: "mapped", match: ["match-rule"], label: "L".repeat(160), impact: "Impact", action: "Review.",
+    }]);
+    const label = JSON.parse(body).attachments[0].content.body
+      .map((entry: { text: string }) => entry.text)
+      .find((text: string) => text.startsWith("L"));
+
+    expect(label).toHaveLength(160);
+    expect(label).toMatch(/\\\(1\\\)$/);
+  });
+
   it("counts runner errors hidden by both display and storage caps", () => {
     const summary = aggregateHealth({ allTests: () => [] } as unknown as Suite, compileCategories());
     const body = buildCeoHealthMessage(summary, {}, {
@@ -190,6 +234,19 @@ describe("CEO health report", () => {
     const text = JSON.parse(body).attachments[0].content.body.map((entry: { text: string }) => entry.text).join("\n");
 
     expect(text).toContain("21 additional runner issues omitted.");
+  });
+
+  it("does not sanitize runner errors again when they are already sanitized", () => {
+    const summary = aggregateHealth({ allTests: () => [] } as unknown as Suite, compileCategories());
+    const sanitizer = jest.fn((value: string) => value.replace("worker", "changed"));
+    const error = "worker \\[1\\]";
+    const body = buildCeoHealthMessage(summary, { sanitizeText: sanitizer }, {
+      status: "failed", duration: 1000, errors: [error], errorsSanitized: true,
+    }, []);
+    const text = JSON.parse(body).attachments[0].content.body.map((entry: { text: string }) => entry.text).join("\n");
+
+    expect(text).toContain(`Runner issue: ${error} (cause unconfirmed).`);
+    expect(sanitizer.mock.calls.some(([value]) => value.includes("worker"))).toBe(false);
   });
 
   it("keeps fallback cards within the byte budget when runner errors are large", () => {
