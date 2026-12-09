@@ -161,7 +161,88 @@ receiving service may still display messages in a different order.
 The health reporter always sends the same Adaptive Card payload format; its
 `webhookType` option is validated for compatibility but does not change the card.
 
-To roll back the optional health report, remove its second reporter entry. To stop automatic evidence capture without changing reporting, remove or disable the consumer fixture that calls `captureEnvSignals()`. Removing `record()` calls stops only manually added signals; the original reporter remains independent.
+#### CEO impact-and-actions report
+
+The health reporter can also send a concise report for a leadership audience.
+It uses the live Playwright suite and results supplied to the reporter; it does
+not read or require the JSON reporter's output. `reportType` defaults to
+`"dev"`, preserving the existing health card. Set it to `"ceo"` to show a
+compact outcome line followed by up to three issue groups and their actions.
+Failures that do not match a configured issue are grouped by sanitized error
+text and labeled with an unconfirmed cause and a neutral review action.
+
+The package's starter rules are in [`ceo-report-mappings.json`](./ceo-report-mappings.json).
+An app can pass its own JSON file with `ceoMappingsFile`; its path is resolved
+from the Playwright process working directory. App rules with an existing `id`
+update only the supplied fields of that built-in rule, new IDs add rules, and `{ "id": "...", "enabled": false }`
+disables a built-in rule. Rules match case-insensitive literal substrings in
+the sanitized test title, error, and signal kinds. The first matching rule is
+used for each failed test. Use `{count}` in `impact` to insert the number of
+matched tests.
+
+For example, both styles can be posted independently after the standard result
+card, or register only the CEO entry (or neither health entry):
+
+```javascript
+reporter: [
+  ["@martymcfly9597/playwright-msteams-reporter", { webhookType: "powerautomate" }],
+  ["@martymcfly9597/playwright-msteams-reporter/healthReporter", {
+    webhookType: "powerautomate",
+    reportType: "dev",
+  }],
+  ["@martymcfly9597/playwright-msteams-reporter/healthReporter", {
+    webhookType: "powerautomate",
+    reportType: "ceo",
+    environment: "QA",
+    ceoMappingsFile: "./config/ceo-report-mappings.json",
+    linkToResultsUrl: process.env.RESULTS_URL,
+  }],
+]
+```
+
+App mapping files use the same structure as the package defaults. Keep
+application-specific rules in your own project's mapping file; the package
+defaults stay domain-neutral. A typical file adds a rule, adjusts a built-in
+rule by `id`, and disables a built-in rule:
+
+```json
+{
+  "rules": [
+    {
+      "id": "locked-test-account",
+      "match": ["test account is locked", "account locked"],
+      "label": "Locked test accounts",
+      "impact": "Sign-in checks blocked by a locked test account: {count}.",
+      "action": "Unlock or replace the affected test accounts."
+    },
+    { "id": "backend-error", "action": "Check the service dashboard and recent deployments." },
+    { "id": "test-script-data", "enabled": false }
+  ]
+}
+```
+
+| Field | New rule | Notes |
+| --- | --- | --- |
+| `id` | Required | Up to 80 letters, digits, `.`, `_`, or `-`, starting with a letter or digit. An existing built-in `id` updates only the supplied fields. |
+| `match` | Required | 1–50 case-insensitive literal substrings (up to 200 characters each) searched in the sanitized test title, error text, and signal kinds. |
+| `label` | Required | Issue-group heading (up to 160 characters). |
+| `impact` | Required | Up to 500 characters; `{count}` is replaced by the number of matched tests. |
+| `action` | Required | One concrete next step (up to 500 characters). |
+| `enabled` | Optional | `false` disables the built-in rule with that `id`. |
+
+To write a rule, copy a stable phrase from a real failure message or signal
+kind into `match`, avoiding volatile values such as IDs, timestamps, or amounts.
+Describe what is affected in `impact` and give one next step in `action`.
+Built-in rules are checked first (an override keeps its rule's position), then
+new rules in file order; the first match owns a failed test. A file can contain
+up to 200 rules. A disable entry for an unknown `id`, or a new rule missing a
+required field, fails reporter startup.
+
+Keep mappings factual and action-oriented. Unmapped error text is sanitized
+before it is displayed, and the report does not send test details to an AI
+service.
+
+To disable one health-card style, remove that reporter entry; remove all health reporter entries to disable the health report. To stop automatic evidence capture without changing reporting, remove or disable the consumer fixture that calls `captureEnvSignals()`. Removing `record()` calls stops only manually added signals; the original reporter remains independent.
 
 Signals are consumer-provided Playwright annotations using the
 `env-signal:<kind>` prefix by default. The reporter does not capture browser or

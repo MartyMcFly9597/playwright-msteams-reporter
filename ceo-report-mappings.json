@@ -1,0 +1,25 @@
+{
+  "rules": [
+    {
+      "id": "authentication-access",
+      "match": ["sso-auth", "http-auth", "403 forbidden", "401 unauthorized"],
+      "label": "Authentication/access issues",
+      "impact": "Authentication or access issues affected {count} checks.",
+      "action": "Review identity-provider and gateway access policies."
+    },
+    {
+      "id": "backend-error",
+      "match": ["http 500", "returned 500", "internal server error", "http-5xx"],
+      "label": "Backend service errors",
+      "impact": "Checks encountered a backend error: {count}.",
+      "action": "Review service health and recent deployments."
+    },
+    {
+      "id": "test-script-data",
+      "match": ["test data issue", "test script issue"],
+      "label": "Test script or data",
+      "impact": "Checks were affected by a test script or data issue: {count}.",
+      "action": "Review the affected test scripts and test data."
+    }
+  ]
+}
