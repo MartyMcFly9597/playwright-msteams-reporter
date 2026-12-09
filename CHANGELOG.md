@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-09
+
+- Add an opt-in `reportType: "ceo"` to the health reporter. It summarizes Playwright outcomes and groups issues by impact and next action. The existing developer report remains the default.
+- Use the bundled issue mappings or customize them with `ceoMappingsFile`. Unmatched errors are marked as unconfirmed, and unexpected passes are reported separately from failures.
+
 ## [0.5.0] - 2026-10-24
 
 - Declare support for Node.js 22 or newer; CI verifies Node.js 22, 24, and 26.
