@@ -4,10 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-## [0.6.0] - 2026-12-09
+## [0.6.1] - 2026-12-09
 
 - Add an opt-in `reportType: "ceo"` to the health reporter. It summarizes Playwright outcomes and groups issues by impact and next action. The existing developer report remains the default.
-- Use the bundled issue mappings or customize them with `ceoMappingsFile`. Unmatched errors are marked as unconfirmed, and unexpected passes are reported separately from failures.
+- Bundle domain-neutral issue mappings (authentication/access, backend errors, and test script or data issues). Define application-specific rules in your own `ceoMappingsFile`; the README documents the rule format. Unmatched errors are marked as unconfirmed, and unexpected passes are reported separately from failures.
+
+## [0.6.0] - 2026-12-09 [YANKED]
+
+- Withdrawn from npm; use 0.6.1.
 
 ## [0.5.0] - 2026-10-24
 
