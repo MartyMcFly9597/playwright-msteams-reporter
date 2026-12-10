@@ -160,7 +160,10 @@ describe("CEO health report", () => {
   ])("names uncategorized error %j as %j", (message, expected) => {
     const body = buildCeoHealthMessage(summaryOf(failure("a", message)), {}, run(), []);
 
-    expect(groupRows(body)).toEqual([[`${expected} (1)`, "Not yet categorized", "Review the detailed test report."]]);
+    const rootCause = expected === "Failed without an error message"
+      ? "Unknown; no error message was reported."
+      : "Not yet categorized";
+    expect(groupRows(body)).toEqual([[`${expected} (1)`, rootCause, "Review the detailed test report."]]);
   });
 
   it("keeps numbers in error messages from splitting groups", () => {
@@ -250,17 +253,55 @@ describe("CEO health report", () => {
     const tests = [
       failure("wrong-prefix", undefined, { annotations: ["env-signal:http-5xx"] }),
       failure("noise", undefined, { annotations: ["signal:ambient"] }),
+      failure("valid-prefix", undefined, { annotations: ["signal:http-5xx"] }),
     ];
     const summary = aggregateHealth({ allTests: () => tests } as unknown as Suite,
       compileCategories([{ name: "Ambient", kinds: ["ambient"], noise: true }]), "signal:");
     const body = buildCeoHealthMessage(summary, {}, run(), [
-      { id: "http", match: ["env-signal:http-5xx"], label: "Backend outage", rootCause: "Outage.", action: "Investigate." },
+      { id: "http", match: ["http-5xx"], label: "Backend outage", rootCause: "Outage.", action: "Investigate." },
       { id: "ambient", match: ["signal:ambient"], label: "Ambient signal", rootCause: "Noise.", action: "Ignore." },
     ]);
 
     expect(groupRows(body)).toEqual([
-      ["Failed without an error message (2)", "Not yet categorized", "Review the detailed test report."],
+      ["Failed without an error message (2)", "Unknown; no error message was reported.", "Review the detailed test report."],
+      ["Backend outage (1)", "Outage.", "Investigate."],
     ]);
+  });
+
+  it("uses a fixed row for missing messages without matching test titles", () => {
+    const summary = summaryOf(failure("Backend returned HTTP 500"));
+    const context = run({ errors: [""] });
+    const mappings = [{
+      id: "title-match", match: ["backend returned http 500"], label: "Title match",
+      rootCause: "Title.", action: "Ignore.",
+    }];
+    const body = buildCeoHealthMessage(summary, {}, context, mappings);
+    const report = buildCeoUnmappedReport(summary, {}, context, mappings);
+    const runnerOnly = buildCeoHealthMessage(summaryOf(), {}, run({ errors: [""] }), mappings);
+
+    expect(groupRows(body)).toEqual([
+      ["Failed without an error message (2)", "Unknown; no error message was reported.", "Review the detailed test report."],
+    ]);
+    expect(report.uncategorized).toEqual([]);
+    expect(groupRows(runnerOnly)).toEqual([
+      ["Failed without an error message (1)", "Unknown; no error message was reported.", "Review the test run log."],
+    ]);
+  });
+
+  it("groups long error names when digit lengths differ", () => {
+    const summary = summaryOf(
+      failure("a", "Error: Item 7 could not be processed because the remote service rejected the request with a generic validation code after processing additional details"),
+      failure("b", "Error: Item 999 could not be processed because the remote service rejected the request with a generic validation code after processing additional details"),
+      failure("c", "Error: Item 12345 could not be processed because the remote service rejected the request with a generic validation code after processing additional details"),
+    );
+    const context = run();
+    const body = buildCeoHealthMessage(summary, {}, context, []);
+    const report = buildCeoUnmappedReport(summary, {}, context, []);
+
+    expect(groupRows(body)).toHaveLength(1);
+    expect(groupRows(body)[0][0]).toMatch(/\(3\)$/);
+    expect(report.uncategorized).toHaveLength(1);
+    expect(report.uncategorized[0].count).toBe(3);
   });
 
   it("sanitizes configured texts and escapes Markdown in every cell", () => {
@@ -332,13 +373,17 @@ describe("CEO health report", () => {
       failure("d", "Widget 12 not found"),
       failure("e"),
       failure("f", "Backend returned HTTP 500"),
+      failure("g", "TimeoutError: locator.click: Timeout 30000ms exceeded."),
+      failure("h", "TimeoutError: locator.click: Timeout 15000ms exceeded."),
+      failure("i", "Error: Settings page did not open\n\nexpect(locator).toBeVisible() failed"),
+      failure("j", "Error: expect(locator).toBeVisible() failed"),
     );
     const context = run({ errors: ["Global setup failed: seed script exited"] });
     const mappings = loadCeoMappings();
     const report = buildCeoUnmappedReport(summary, {}, context, mappings);
 
     expect(report.instructions).toContain("ceoMappingsFile");
-    expect(report.uncategorized[0]).toEqual({
+    expect(report.uncategorized.find(entry => entry.rule.label === "Failed to open settings")).toEqual({
       count: 2,
       error: "Error: Failed to open settings: locator.click: Timeout 30000ms exceeded.",
       examples: ["Smoke > a", "Smoke > b"],
@@ -347,24 +392,24 @@ describe("CEO health report", () => {
         rootCause: "Not yet categorized", action: "Review the detailed test report.",
       },
     });
-    expect(report.uncategorized.map(entry => [entry.count, entry.rule.label, entry.rule.match])).toEqual([
-      [2, "Failed to open settings", ["failed to open settings"]],
-      [1, "Failed without an error message", ["smoke > e"]],
-      [1, "Global setup failed: seed script exited", ["global setup failed: seed script exited"]],
-      [1, "Page element did not appear in time", ["locator.waitfor: timeout"]],
-      [1, "Widget 12 not found", ["widget 12 not found"]],
-    ]);
-    expect(report.uncategorized[2]).toMatchObject({ examples: ["(test run error)"], rule: { action: "Review the test run log." } });
+    const ruleLabels = report.uncategorized.map(entry => entry.rule.label);
+    expect(ruleLabels).not.toContain("Failed without an error message");
+    expect(ruleLabels.indexOf("Failed to open settings"))
+      .toBeLessThan(ruleLabels.indexOf("Could not interact with a page element in time"));
+    expect(ruleLabels.indexOf("Settings page did not open"))
+      .toBeLessThan(ruleLabels.indexOf("Expected page element was not visible"));
+    expect(report.uncategorized.find(entry => entry.rule.label === "Global setup failed: seed script exited"))
+      .toMatchObject({ examples: ["(test run error)"], rule: { action: "Review the test run log." } });
 
     const edited = report.uncategorized.map(entry => ({ ...entry.rule, rootCause: `Known cause of ${entry.rule.label}.` }));
     withMappingsFile({ rules: edited }, path => {
       const next = loadCeoMappings(path);
-      const before = groupRows(buildCeoHealthMessage(summary, {}, context, mappings));
-      const after = groupRows(buildCeoHealthMessage(summary, {}, context, next));
+      const before = groupRows(buildCeoHealthMessage(summary, {}, context, mappings)).map(row => row[0]);
+      const after = groupRows(buildCeoHealthMessage(summary, {}, context, next)).map(row => row[0]);
 
       expect(buildCeoUnmappedReport(summary, {}, context, next).uncategorized).toEqual([]);
-      expect(after.map(row => row[0])).toEqual(before.map(row => row[0]));
-      expect(after.some(row => row[1] === "Not yet categorized")).toBe(false);
+      expect(after).toEqual(before);
+      expect(groupRows(buildCeoHealthMessage(summary, {}, context, next)).some(row => row[1] === "Not yet categorized")).toBe(false);
     });
   });
 

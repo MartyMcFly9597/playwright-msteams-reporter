@@ -126,13 +126,14 @@ interface IssueRow {
 
 interface IssueGroup extends IssueRow {
   key: string;
-  uncategorized?: { error: string; matches: string[]; examples: string[] };
+  uncategorized?: { error: string; matches: string[]; examples: string[]; sources: Set<string> };
 }
 
 const notCategorized = "Not yet categorized";
 const reviewTestReport = "Review the detailed test report.";
 const reviewRunLog = "Review the test run log.";
 const missingMessage = "Failed without an error message";
+const missingMessageCause = "Unknown; no error message was reported.";
 const runErrorExample = "(test run error)";
 
 const cleaner = (options: HealthDisplayOptions, webhookUrl?: string): CleanText =>
@@ -221,9 +222,16 @@ function testLabel(test: TestCase, options: HealthDisplayOptions, clean: CleanTe
   return clean(label || "Unnamed test", 300, false);
 }
 
-function failureSource(failure: HealthFailure, label: string, diagnostic: string, clean: CleanText): string {
+function failureSource(
+  failure: HealthFailure,
+  label: string,
+  diagnostic: string,
+  clean: CleanText,
+  includeLabel = true
+): string {
   const signals = failure.signalKinds?.join(" ") ?? "";
-  return [label, diagnostic, clean(signals, 500, false), ...failure.categories.map(category => clean(category, 120, false))]
+  return [...(includeLabel ? [label] : []), diagnostic, clean(signals, 500, false),
+    ...failure.categories.map(category => clean(category, 120, false))]
     .filter(Boolean).join("\n").toLowerCase();
 }
 
@@ -254,15 +262,20 @@ function collectGroups(
     const line = firstLine(text);
     const named = line ? nameError(line) : { name: missingMessage, match: emptyMatch };
     const label = clipText(named.name, 100);
-    const group = addTo(`error:${label.toLowerCase().replace(/\d+/g, "#").replace(/\s+/g, " ")}`, () => ({
+    const hasMessage = Boolean(line);
+    const key = hasMessage
+      ? `error:${clipUnits(named.name.toLowerCase().replace(/\d+/g, "#").replace(/\s+/g, " "), 100)}`
+      : "error:missing";
+    const group = addTo(key, () => ({
       label,
-      rootCause: notCategorized,
+      rootCause: hasMessage ? notCategorized : missingMessageCause,
       action: reviewRunLog,
-      uncategorized: { error: clipText(line, 300), matches: [], examples: [] },
+      ...(hasMessage ? { uncategorized: { error: clipText(line, 300), matches: [], examples: [], sources: new Set<string>() } } : {}),
     }));
     if (fromTest) group.action = reviewTestReport;
     const details = group.uncategorized;
     if (!details) return;
+    details.sources.add(source);
     if (named.match && details.matches.length < 50 && !details.matches.includes(named.match)) details.matches.push(named.match);
     if (details.examples.length < 3 && !details.examples.includes(example)) details.examples.push(example);
   };
@@ -280,7 +293,8 @@ function collectGroups(
     const label = testLabel(failure.test, options, clean);
     const error = failure.result?.errors?.[0];
     const diagnostic = clean(error?.message ?? error?.value ?? "", 1200, false);
-    categorize(failureSource(failure, label, diagnostic, clean), diagnostic, label, clipUnits(label.toLowerCase(), 200).trim(), true);
+    categorize(failureSource(failure, label, diagnostic, clean, Boolean(firstLine(diagnostic))),
+      diagnostic, label, clipUnits(label.toLowerCase(), 200).trim(), true);
   }
   for (const error of context.errors) {
     // Stored runner errors are already sanitized and Markdown-escaped; unescape them instead of sanitizing twice.
@@ -472,8 +486,9 @@ export function buildCeoHealthMessage(
 }
 
 const unmappedInstructions = "These error groups matched no CEO mapping rule. To categorize one, copy its rule into the rules array of your " +
-  "ceoMappingsFile, replace rootCause and action with the confirmed root cause and follow-up action, and combine related rules " +
-  "by merging their match strings. Categorized errors leave this list on the next run.";
+  "ceoMappingsFile, replace rootCause and action with the confirmed root cause and follow-up action, then append the rules " +
+  "in the listed order to the end of the rules array because the first matching rule wins. Combine related groups by merging " +
+  "their match strings. Failures without an error message get a separate row and are not listed here.";
 
 export function buildCeoUnmappedReport(
   summary: HealthSummary,
@@ -485,7 +500,8 @@ export function buildCeoUnmappedReport(
   const groups = collectGroups(summary, options, context, mappings, cleaner(options, webhookUrl));
   // Built-in ids stay reserved even when disabled, so a pasted stub never collides with an override entry.
   const used = new Set([...defaultCeoMappings, ...mappings].map(rule => rule.id.toLowerCase()));
-  const uncategorized = groups.flatMap(group => {
+  type UnmappedEntry = CeoUnmappedReport["uncategorized"][number] & { sources: string[] };
+  const uncategorized: UnmappedEntry[] = groups.flatMap(group => {
     const details = group.uncategorized;
     if (!details) return [];
     const base = group.label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+/, "").slice(0, 60).replace(/-+$/, "") || "error";
@@ -503,7 +519,44 @@ export function buildCeoUnmappedReport(
         rootCause: notCategorized,
         action: group.action,
       },
+      sources: [...details.sources],
     }];
   });
-  return { instructions: unmappedInstructions, uncategorized };
+  const termCount = uncategorized.reduce((total, entry) => total + entry.rule.match.length, 0);
+  const sourceCount = uncategorized.reduce((total, entry) => total + entry.sources.length, 0);
+  let ordered = uncategorized;
+  if (termCount * sourceCount <= 1_000_000) {
+    const blockers = uncategorized.map(() => 0);
+    const dependents = uncategorized.map(() => new Set<number>());
+    for (let target = 0; target < uncategorized.length; target += 1) {
+      const terms = uncategorized[target].rule.match;
+      for (let sourceIndex = 0; sourceIndex < uncategorized.length; sourceIndex += 1) {
+        if (sourceIndex === target || !terms.some(term =>
+          uncategorized[sourceIndex].sources.some(source => source.includes(term.toLowerCase())))) continue;
+        blockers[target] += 1;
+        dependents[sourceIndex].add(target);
+      }
+    }
+    const placed = new Set<number>();
+    ordered = [];
+    while (ordered.length < uncategorized.length) {
+      let next = -1;
+      for (let index = 0; index < uncategorized.length; index += 1) {
+        if (!placed.has(index) && blockers[index] === 0) {
+          next = index;
+          break;
+        }
+      }
+      if (next === -1) next = uncategorized.findIndex((_entry, index) => !placed.has(index));
+      placed.add(next);
+      ordered.push(uncategorized[next]);
+      for (const dependent of dependents[next]) {
+        if (!placed.has(dependent)) blockers[dependent] -= 1;
+      }
+    }
+  }
+  return {
+    instructions: unmappedInstructions,
+    uncategorized: ordered.map(({ sources: _sources, ...entry }) => entry),
+  };
 }

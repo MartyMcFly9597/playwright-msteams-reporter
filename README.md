@@ -291,6 +291,11 @@ every CEO run, including clean runs, so it lists only the latest run's
 uncategorized errors. Missing directories are created; if the file cannot be
 written, the reporter logs an error and still sends the card.
 
+Append the copied rules to the end of the `rules` array in the order listed:
+the first matching rule wins, and the report places more specific matches
+before broader terms when they overlap. Failures without an error message get
+their own row and are not included in this file.
+
 Keep mappings factual and action-oriented. Unmapped error text is sanitized
 before it is displayed, and the report does not send test details to an AI
 service.
