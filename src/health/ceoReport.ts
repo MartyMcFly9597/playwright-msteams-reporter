@@ -2,16 +2,26 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { TestCase } from "@playwright/test/reporter";
 import { redactWebhookUrl } from "../utils/redactWebhookUrl";
-import type { HealthSummary } from "./aggregate";
-import { sanitizeHealthText } from "./render";
+import type { HealthFailure, HealthSummary } from "./aggregate";
+import { escapeMarkdown, sanitizeHealthText } from "./render";
 import type { HealthDisplayOptions, HealthRunContext } from "./render";
 
 export interface CeoIssueMapping {
   id: string;
   match: string[];
   label: string;
-  impact: string;
+  rootCause: string;
   action: string;
+}
+
+export interface CeoDisplayOptions extends HealthDisplayOptions {
+  /** Error-group rows shown before the "Show all" toggle. Defaults to 7; valid range is 1 to 100. */
+  ceoVisibleRows?: number;
+}
+
+export interface CeoUnmappedReport {
+  instructions: string;
+  uncategorized: { count: number; error: string; examples: string[]; rule: CeoIssueMapping }[];
 }
 
 interface CeoIssueMappingOverride extends Partial<CeoIssueMapping> {
@@ -21,6 +31,10 @@ interface CeoIssueMappingOverride extends Partial<CeoIssueMapping> {
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+const optionalText = (value: unknown, limit: number): value is string | undefined =>
+  value === undefined || (typeof value === "string" && value.trim() !== "" && value.length <= limit);
+const isComplete = (rule: CeoIssueMappingOverride): boolean =>
+  rule.match !== undefined && rule.label !== undefined && rule.rootCause !== undefined && rule.action !== undefined;
 
 function validateRule(rule: unknown): CeoIssueMappingOverride {
   if (!isRecord(rule) || typeof rule.id !== "string" || !/^[a-z0-9][a-z0-9._-]{0,79}$/i.test(rule.id) ||
@@ -28,19 +42,19 @@ function validateRule(rule: unknown): CeoIssueMappingOverride {
     throw new Error("Invalid CEO mapping configuration");
   }
   if (rule.enabled === false) return { id: rule.id, enabled: false };
-  const { match, label, impact, action } = rule;
+  const { match, label, rootCause, impact, action } = rule;
   if ((match !== undefined && (!Array.isArray(match) || match.length === 0 || match.length > 50 ||
       match.some(value => typeof value !== "string" || !value.trim() || value.length > 200))) ||
-      (label !== undefined && (typeof label !== "string" || !label.trim() || label.length > 160)) ||
-      (impact !== undefined && (typeof impact !== "string" || !impact.trim() || impact.length > 500)) ||
-      (action !== undefined && (typeof action !== "string" || !action.trim() || action.length > 500))) {
+      !optionalText(label, 160) || !optionalText(rootCause, 500) || !optionalText(impact, 500) || !optionalText(action, 500)) {
     throw new Error("Invalid CEO mapping configuration");
   }
+  // `impact` is the earlier name of `rootCause`; normalizing it lets an `impact` override replace a built-in root cause.
+  const cause = rootCause ?? impact;
   return {
     id: rule.id,
     ...(match !== undefined ? { match: [...match] as string[] } : {}),
     ...(label !== undefined ? { label } : {}),
-    ...(impact !== undefined ? { impact } : {}),
+    ...(cause !== undefined ? { rootCause: cause } : {}),
     ...(action !== undefined ? { action } : {}),
   };
 }
@@ -50,7 +64,7 @@ function readDefaultMappings(): CeoIssueMapping[] {
     const document: unknown = JSON.parse(readFileSync(resolve(__dirname, "../../ceo-report-mappings.json"), "utf8"));
     if (!isRecord(document) || !Array.isArray(document.rules)) throw new Error("Invalid built-in CEO mappings");
     const rules = document.rules.map(validateRule);
-    if (rules.some(rule => rule.enabled === false) || new Set(rules.map(rule => rule.id)).size !== rules.length) {
+    if (rules.some(rule => rule.enabled === false || !isComplete(rule)) || new Set(rules.map(rule => rule.id)).size !== rules.length) {
       throw new Error("Invalid built-in CEO mappings");
     }
     return rules as CeoIssueMapping[];
@@ -85,9 +99,7 @@ export function loadCeoMappings(filePath?: string): CeoIssueMapping[] {
       continue;
     }
     const existing = mappings.get(rule.id);
-    if (!existing && (rule.match === undefined || rule.label === undefined || rule.impact === undefined || rule.action === undefined)) {
-      throw new Error("Invalid CEO mapping configuration");
-    }
+    if (!existing && !isComplete(rule)) throw new Error("Invalid CEO mapping configuration");
     mappings.set(rule.id, {
       ...existing,
       ...rule,
@@ -97,13 +109,105 @@ export function loadCeoMappings(filePath?: string): CeoIssueMapping[] {
   return [...mappings.values()];
 }
 
-interface IssueGroup {
-  id: string;
+type CleanText = (value: string, limit?: number, escapeMarkdownText?: boolean) => string;
+type CardElement = Record<string, unknown>;
+
+interface ErrorName {
+  name: string;
+  match: string;
+}
+
+interface IssueRow {
   label: string;
-  impact: string;
+  rootCause: string;
   action: string;
   count: number;
-  fallback?: boolean;
+}
+
+interface IssueGroup extends IssueRow {
+  key: string;
+  uncategorized?: { error: string; matches: string[]; examples: string[] };
+}
+
+const notCategorized = "Not yet categorized";
+const reviewTestReport = "Review the detailed test report.";
+const reviewRunLog = "Review the test run log.";
+const missingMessage = "Failed without an error message";
+const runErrorExample = "(test run error)";
+
+const cleaner = (options: HealthDisplayOptions, webhookUrl?: string): CleanText =>
+  (value, limit = 300, escapeMarkdownText = false) =>
+    sanitizeHealthText(value, limit, webhookUrl, options.sanitizeText, escapeMarkdownText);
+
+// Clips by UTF-16 units, as mapping validation counts them, without splitting a surrogate pair.
+function clipUnits(value: string, limit: number): string {
+  if (value.length <= limit) return value;
+  const code = value.charCodeAt(limit - 1);
+  return value.slice(0, code >= 0xd800 && code <= 0xdbff ? limit - 1 : limit);
+}
+
+const clipText = (value: string, limit: number): string =>
+  value.length <= limit ? value : `${clipUnits(value, limit - 1).trimEnd()}\u2026`;
+
+const firstLine = (text: string): string => text.split("\n").map(line => line.trim()).find(Boolean) ?? "";
+
+const playwrightCall = String.raw`(?:locator|page|frame|frameLocator|elementHandle|browserContext|browser|keyboard|mouse|apiRequestContext|request|response|route)\.\w+`;
+const leadingNoise = /^(?:\s|\w*Error:|[\u00B7\u2022\u2190-\u2BFF\uFE0F\u200D*:!>-]|[\uD83C-\uD83E][\uDC00-\uDFFF])+/;
+const stepPattern = new RegExp(String.raw`^(.{3,}?):\s+(?=${playwrightCall}|expect\(|Timeout \d|Timed out \d|\w*Error:|net::ERR_|Target page|Test timeout)`);
+const callPattern = new RegExp(String.raw`^(?:${playwrightCall}|expect(?:\.\w+)?)$`);
+const assertionNames = new Map([
+  ["toBeVisible", "Expected page element was not visible"],
+  ["not.toBeHidden", "Expected page element was not visible"],
+  ["not.toBeVisible", "Page element was unexpectedly visible"],
+  ["toBeHidden", "Page element was unexpectedly visible"],
+  ["toHaveText", "Page showed unexpected text"],
+  ["toContainText", "Page showed unexpected text"],
+  ["toHaveURL", "Page was at an unexpected address"],
+  ["toHaveTitle", "Page had an unexpected title"],
+]);
+
+function timeoutName(method: string): string {
+  if (/^(?:waitFor|waitForSelector)$/.test(method)) return "Page element did not appear in time";
+  if (/^(?:click|dblclick|tap|check|uncheck|hover)$/.test(method)) return "Could not interact with a page element in time";
+  if (/^(?:fill|type|press|pressSequentially|selectOption|setInputFiles)$/.test(method)) return "Could not enter data into a page element in time";
+  if (/^(?:goto|reload|waitForURL|waitForNavigation|waitForLoadState)$/.test(method)) return "Page did not load in time";
+  if (/^(?:waitForResponse|waitForRequest)$/.test(method)) return "Expected network activity did not happen in time";
+  return "Page action timed out";
+}
+
+function plainName(text: string): ErrorName | undefined {
+  if (/^Test timeout of \d+ms exceeded/i.test(text)) return { name: "Test timed out", match: "test timeout of" };
+  const assertion = /expect(?:\.soft|\.poll)?\((\w+)\)\.(not\.)?(\w+)\(/.exec(text);
+  if (assertion) {
+    const [fragment, subject, negation = "", matcher] = assertion;
+    const name = subject === "received" || subject === "value" ? "Value check failed"
+      : assertionNames.get(negation + matcher) ?? `Check failed (${negation}${matcher})`;
+    return { name, match: fragment.toLowerCase() };
+  }
+  const timeout = /^(locator|page|frame)\.(\w+): Timeout\b/.exec(text);
+  if (timeout) return { name: timeoutName(timeout[2]), match: `${timeout[1]}.${timeout[2]}: timeout`.toLowerCase() };
+  const network = /net::(ERR_[A-Z0-9_]+)/.exec(text);
+  if (network) return { name: `Page could not be reached (net::${network[1]})`, match: `net::${network[1]}`.toLowerCase() };
+  const closed = /has been closed|target closed|browser has disconnected/i.exec(text);
+  if (closed) return { name: "Browser closed unexpectedly", match: closed[0].toLowerCase() };
+  if (/strict mode violation/i.test(text)) return { name: "More than one page element matched", match: "strict mode violation" };
+  return undefined;
+}
+
+function describedName(text: string): ErrorName {
+  const name = text.replace(/[\s.:;,]+$/, "") || text;
+  const lower = name.toLowerCase();
+  // A long digit-free fragment keeps matching when IDs, counts, or timeouts change between runs.
+  const fragment = lower.split(/\d+/).map(part => part.trim())
+    .reduce((longest, part) => part.length > longest.length ? part : longest, "");
+  return { name, match: clipUnits(fragment.length >= 12 ? fragment : lower, 200).trim() };
+}
+
+function nameError(line: string): ErrorName {
+  const text = line.replace(leadingNoise, "") || line;
+  const step = stepPattern.exec(text)?.[1];
+  if (step && !callPattern.test(step)) return describedName(step);
+  return plainName(text) ?? describedName(text);
 }
 
 function testLabel(test: TestCase, options: HealthDisplayOptions, clean: CleanText): string {
@@ -117,12 +221,134 @@ function testLabel(test: TestCase, options: HealthDisplayOptions, clean: CleanTe
   return clean(label || "Unnamed test", 300, false);
 }
 
-function failureText(failure: HealthSummary["failures"][number], options: HealthDisplayOptions, clean: CleanText): string {
-  const error = failure.result?.errors?.[0];
-  const diagnostic = error?.message ?? error?.value ?? "";
+function failureSource(failure: HealthFailure, label: string, diagnostic: string, clean: CleanText): string {
   const signals = failure.signalKinds?.join(" ") ?? "";
-  return [testLabel(failure.test, options, clean), clean(diagnostic, 1200, false), clean(signals, 500, false), ...failure.categories.map(category => clean(category, 120, false))]
-    .filter(Boolean).join("\n").toLocaleLowerCase();
+  return [label, diagnostic, clean(signals, 500, false), ...failure.categories.map(category => clean(category, 120, false))]
+    .filter(Boolean).join("\n").toLowerCase();
+}
+
+function collectGroups(
+  summary: HealthSummary,
+  options: HealthDisplayOptions,
+  context: HealthRunContext,
+  mappings: CeoIssueMapping[],
+  clean: CleanText
+): IssueGroup[] {
+  const groups = new Map<string, IssueGroup>();
+  const addTo = (key: string, create: () => Omit<IssueGroup, "key" | "count">): IssueGroup => {
+    const group = groups.get(key) ?? { key, count: 0, ...create() };
+    group.count += 1;
+    groups.set(key, group);
+    return group;
+  };
+  const categorize = (source: string, text: string, example: string, emptyMatch: string, fromTest: boolean): void => {
+    const mapping = mappings.find(rule => rule.match.some(term => source.includes(term.toLowerCase())));
+    if (mapping) {
+      addTo(`rule:${mapping.id}`, () => ({
+        label: clean(mapping.label, 160, false),
+        rootCause: clean(mapping.rootCause, 500, false),
+        action: clean(mapping.action, 500, false),
+      }));
+      return;
+    }
+    const line = firstLine(text);
+    const named = line ? nameError(line) : { name: missingMessage, match: emptyMatch };
+    const label = clipText(named.name, 100);
+    const group = addTo(`error:${label.toLowerCase().replace(/\d+/g, "#").replace(/\s+/g, " ")}`, () => ({
+      label,
+      rootCause: notCategorized,
+      action: reviewRunLog,
+      uncategorized: { error: clipText(line, 300), matches: [], examples: [] },
+    }));
+    if (fromTest) group.action = reviewTestReport;
+    const details = group.uncategorized;
+    if (!details) return;
+    if (named.match && details.matches.length < 50 && !details.matches.includes(named.match)) details.matches.push(named.match);
+    if (details.examples.length < 3 && !details.examples.includes(example)) details.examples.push(example);
+  };
+
+  for (const failure of summary.failures) {
+    // An unexpected outcome whose final attempt passed is an unexpected pass, not a failure to categorize.
+    if (failure.result?.status === "passed") {
+      addTo("unexpected:passed", () => ({
+        label: "Unexpected passes",
+        rootCause: "Tests marked as expected to fail passed.",
+        action: "Review whether the expected failure is still correct.",
+      }));
+      continue;
+    }
+    const label = testLabel(failure.test, options, clean);
+    const error = failure.result?.errors?.[0];
+    const diagnostic = clean(error?.message ?? error?.value ?? "", 1200, false);
+    categorize(failureSource(failure, label, diagnostic, clean), diagnostic, label, clipUnits(label.toLowerCase(), 200).trim(), true);
+  }
+  for (const error of context.errors) {
+    // Stored runner errors are already sanitized and Markdown-escaped; unescape them instead of sanitizing twice.
+    const text = context.errorsSanitized ? error.replace(/\\([\s\S])/g, "$1") : clean(error, 300, false);
+    categorize(text.toLowerCase(), text, runErrorExample, missingMessage.toLowerCase(), false);
+  }
+  const omitted = context.errorsOmitted ?? 0;
+  if (omitted > 0) {
+    groups.set("run:omitted", {
+      key: "run:omitted",
+      label: "Run errors not recorded",
+      rootCause: "The run reported more errors than the reporter keeps.",
+      action: reviewRunLog,
+      count: omitted,
+    });
+  }
+  return [...groups.values()].sort((left, right) => right.count - left.count ||
+    left.label.localeCompare(right.label, "en") || (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
+}
+
+function rowsFor(groups: IssueGroup[], listed: number): IssueRow[] {
+  const rest = groups.slice(listed);
+  if (!rest.length) return groups;
+  return [...groups.slice(0, listed), {
+    label: "Other errors",
+    rootCause: `${rest.length} more error group${rest.length === 1 ? "" : "s"}.`,
+    action: reviewTestReport,
+    count: rest.reduce((sum, group) => sum + group.count, 0),
+  }];
+}
+
+function tableRow(texts: string[], header = false): CardElement {
+  return {
+    type: "TableRow",
+    cells: texts.map(text => ({
+      type: "TableCell",
+      items: [{ type: "TextBlock", text, wrap: true, ...(header ? { weight: "Bolder" } : {}) }],
+    })),
+  };
+}
+
+function groupRow(row: IssueRow): CardElement {
+  const suffix = ` \\(${row.count}\\)`;
+  const withCount = (text: string) => escapeMarkdown(text.replace(/\{count\}/g, String(row.count)));
+  return tableRow([`${escapeMarkdown(clipText(row.label, 160 - suffix.length))}${suffix}`, withCount(row.rootCause), withCount(row.action)]);
+}
+
+const tableColumns = [{ width: 2 }, { width: 3 }, { width: 3 }];
+const toggleTargets = ["ceo-more-rows", "ceo-show-more", "ceo-show-less"];
+
+function tableElements(rows: IssueRow[], visibleRows: number): CardElement[] {
+  if (!rows.length) return [];
+  const table = (tableRows: CardElement[], firstRowAsHeader: boolean): CardElement =>
+    ({ type: "Table", columns: tableColumns, firstRowAsHeader, rows: tableRows });
+  const visible = table([tableRow(["Error group", "Root cause", "Follow-up action"], true), ...rows.slice(0, visibleRows).map(row => groupRow(row))], true);
+  if (rows.length <= visibleRows) return [visible];
+  const toggle = (id: string, title: string, isVisible: boolean): CardElement => ({
+    type: "ActionSet",
+    id,
+    ...(isVisible ? {} : { isVisible: false }),
+    actions: [{ type: "Action.ToggleVisibility", title, targetElements: toggleTargets }],
+  });
+  return [
+    visible,
+    { type: "Container", id: "ceo-more-rows", isVisible: false, spacing: "None", items: [table(rows.slice(visibleRows).map(row => groupRow(row)), false)] },
+    toggle("ceo-show-more", `Show all ${rows.length} error groups`, true),
+    toggle("ceo-show-less", "Show fewer", false),
+  ];
 }
 
 function formatDuration(ms: number): string {
@@ -135,7 +361,7 @@ function formatDuration(ms: number): string {
   return `${remainingSeconds}s`;
 }
 
-function resultActions(options: HealthDisplayOptions, webhookUrl?: string): { type: string; title: string; url: string }[] {
+function resultActions(options: HealthDisplayOptions, webhookUrl?: string): CardElement[] {
   const value = typeof options.linkToResultsUrl === "function" ? options.linkToResultsUrl() : options.linkToResultsUrl;
   if (typeof value !== "string" || !value || value.length > 2000) return [];
   try {
@@ -150,86 +376,13 @@ function resultActions(options: HealthDisplayOptions, webhookUrl?: string): { ty
   }
 }
 
-type CleanText = (value: string, limit?: number, escapeMarkdownText?: boolean) => string;
-type CeoTextBlock = { type: string; text: string; wrap?: boolean; weight?: string; color?: string };
-
-function addFailureGroup(
-  groups: Map<string, IssueGroup>,
-  failure: HealthSummary["failures"][number],
-  options: HealthDisplayOptions,
-  mappings: CeoIssueMapping[],
-  clean: CleanText
-): void {
-  // An unexpected outcome whose final attempt passed is an unexpected pass, not a failure to map.
-  if (failure.result?.status === "passed") {
-    const existing = groups.get("unexpected:passed");
-    if (existing) existing.count += 1;
-    else groups.set("unexpected:passed", {
-      id: "unexpected:passed",
-      label: "Unexpected passes",
-      impact: "Tests expected to fail passed: {count}.",
-      action: "Review whether the expected failure is still correct.",
-      count: 1,
-    });
-    return;
-  }
-  const source = failureText(failure, options, clean);
-  const mapping = mappings.find(rule => rule.match.some(term => source.includes(term.toLowerCase())));
-  const error = failure.result?.errors?.[0];
-  const diagnostic = clean(error?.message ?? error?.value ?? "", 220, false);
-  const id = mapping?.id ?? `unmapped:${diagnostic || testLabel(failure.test, options, clean)}`;
-  const existing = groups.get(id);
-  if (existing) {
-    existing.count += 1;
-    return;
-  }
-  groups.set(id, mapping ? {
-    id: mapping.id,
-    label: mapping.label,
-    impact: mapping.impact,
-    action: mapping.action,
-    count: 1,
-  } : {
-    id,
-    label: "Other issue",
-    impact: diagnostic ? `Observed error: ${diagnostic}` : "Failure details were unavailable.",
-    action: "Review the detailed test report.",
-    count: 1,
-    fallback: true,
-  });
-}
-
-function formatIssueGroup(group: IssueGroup): IssueGroup {
-  if (group.fallback) {
-    group.impact = group.impact.startsWith("Observed error:")
-      ? group.impact.replace(/^Observed error:/, `Observed error (${group.count} tests):`) + "."
-      : `Failure details unavailable for ${group.count} tests.`;
-    return group;
-  }
-  group.impact = group.impact.replace(/\{count\}/g, String(group.count));
-  return group;
-}
-
-function groupFailures(
-  summary: HealthSummary,
-  options: HealthDisplayOptions,
-  mappings: CeoIssueMapping[],
-  clean: CleanText
-): { groups: IssueGroup[]; totalGroups: number } {
-  const grouped = new Map<string, IssueGroup>();
-  for (const failure of summary.failures) addFailureGroup(grouped, failure, options, mappings, clean);
-  const allGroups = [...grouped.values()].map(formatIssueGroup)
-    .sort((left, right) => right.count - left.count || left.id.localeCompare(right.id));
-  return { groups: allGroups.slice(0, 3), totalGroups: allGroups.length };
-}
-
-function overviewEntries(summary: HealthSummary, options: HealthDisplayOptions, context: HealthRunContext, groupCount: number, clean: CleanText): CeoTextBlock[] {
+function overviewEntries(summary: HealthSummary, options: HealthDisplayOptions, context: HealthRunContext, groupCount: number, clean: CleanText): CardElement[] {
   const total = summary.outcomes.expected + summary.outcomes.unexpected + summary.outcomes.flaky + summary.outcomes.skipped;
   const title = [options.environment, options.title ?? "Test Run Health"]
     .filter((value): value is string => Boolean(value)).map(value => clean(value, 160, true)).join(" - ");
   const hasSignalEvidence = summary.passedWithSignals > 0 || summary.recoveredWithSignals > 0 ||
     summary.flakyWithFinalSignals > 0 || summary.previousAttemptsWithSignals > 0;
-  const entries: CeoTextBlock[] = [
+  const entries: CardElement[] = [
     { type: "TextBlock", text: title, wrap: true, weight: "Bolder" },
     { type: "TextBlock", text: `${summary.outcomes.expected} expected; ${summary.outcomes.unexpected} unexpected; ${summary.outcomes.flaky} flaky; ${summary.outcomes.skipped} skipped; ${total} total. Run ${clean(context.status, 40, true)} in ${formatDuration(context.duration)}.`, wrap: true },
   ];
@@ -249,103 +402,108 @@ function overviewEntries(summary: HealthSummary, options: HealthDisplayOptions, 
   return entries;
 }
 
-function issueEntries(groups: IssueGroup[], totalGroups: number, clean: CleanText): CeoTextBlock[] {
-  const entries: CeoTextBlock[] = [];
-  for (const group of groups) {
-    const countSuffix = ` \\(${group.count}\\)`;
-    entries.push(
-      {
-        type: "TextBlock",
-        text: `${clean(group.label, Math.max(0, 160 - countSuffix.length), true)}${countSuffix}`,
-        wrap: true,
-        weight: "Bolder",
-      },
-      { type: "TextBlock", text: clean(group.impact, 500, true), wrap: true },
-    );
-    if (group.fallback) entries.push({ type: "TextBlock", text: "Cause unconfirmed.", wrap: true, color: "warning" });
-    entries.push({ type: "TextBlock", text: `Next: ${clean(group.action, 300, true)}`, wrap: true });
-  }
-  if (totalGroups > groups.length) {
-    entries.push({ type: "TextBlock", text: `${totalGroups - groups.length} additional issue groups omitted; totals include all failures.`, wrap: true });
-  }
-  return entries;
-}
-
-function runnerErrorEntries(context: HealthRunContext, clean: CleanText): CeoTextBlock[] {
-  const entries: CeoTextBlock[] = context.errors.slice(0, 2).map(error => ({
-    type: "TextBlock",
-    text: `Runner issue: ${context.errorsSanitized ? error : clean(error, 300, true)} (cause unconfirmed).`,
-    wrap: true,
-    color: "attention",
-  }));
-  const totalErrors = context.errors.length + (context.errorsOmitted ?? 0);
-  const omittedErrors = Math.max(0, totalErrors - entries.length);
-  if (omittedErrors) entries.push({
-    type: "TextBlock", text: `${omittedErrors} additional runner issues omitted.`, wrap: true,
-  });
-  return entries;
-}
-
-export function buildCeoHealthMessage(
-  summary: HealthSummary,
-  options: HealthDisplayOptions,
-  context: HealthRunContext,
-  mappings: CeoIssueMapping[],
-  webhookUrl?: string
-): string {
-  const clean = (value: string, limit = 300, escapeMarkdownText = false) =>
-    sanitizeHealthText(value, limit, webhookUrl, options.sanitizeText, escapeMarkdownText);
-  const { groups, totalGroups } = groupFailures(summary, options, mappings, clean);
-  const overview = overviewEntries(summary, options, context, totalGroups, clean);
-  const runnerErrors = runnerErrorEntries(context, clean);
-  const actions = resultActions(options, webhookUrl);
-  const budget = options.maxPayloadBytes ?? 26000;
-  let visibleGroups = Math.min(groups.length, options.maxTests ?? 5);
-  const serialize = (entries: CeoTextBlock[], cardActions: ReturnType<typeof resultActions>) => JSON.stringify({
+function serializeCard(body: CardElement[], actions: CardElement[]): string {
+  return JSON.stringify({
     type: "message",
     attachments: [{
       contentType: "application/vnd.microsoft.card.adaptive",
       contentUrl: null,
       content: {
         type: "AdaptiveCard",
-        version: "1.4",
+        version: "1.6",
         $schema: "https://adaptivecards.io/schemas/adaptive-card.json",
-        body: entries,
+        body,
         msteams: { width: "Full" },
-        actions: cardActions,
+        actions,
       },
     }],
   });
-  const createBody = (count: number) => {
-    const omitted = totalGroups - count;
-    const entries = [
-      ...overview,
-      ...issueEntries(groups.slice(0, count), count, clean),
-      ...(omitted ? [{ type: "TextBlock", text: `${omitted} additional issue groups omitted; totals include all failures.`, wrap: true } satisfies CeoTextBlock] : []),
-      ...runnerErrors,
-    ];
-    return entries;
-  };
-  while (visibleGroups > 0 && Buffer.byteLength(serialize(createBody(visibleGroups), actions), "utf8") > budget) {
-    visibleGroups -= 1;
-  }
-  let body = createBody(visibleGroups);
-  let cardActions = actions;
-  if (Buffer.byteLength(serialize(body, cardActions), "utf8") > budget && cardActions.length) {
-    cardActions = [];
-  }
-  if (Buffer.byteLength(serialize(body, cardActions), "utf8") > budget) {
-    body = [...overview, { type: "TextBlock", text: `${totalGroups} issue groups omitted; totals include all failures.`, wrap: true }, ...runnerErrors];
-    if (Buffer.byteLength(serialize(body, cardActions), "utf8") > budget) {
-      const omittedRunnerErrors = context.errors.length + (context.errorsOmitted ?? 0);
-      body = [
-        ...overview,
-        { type: "TextBlock", text: `${totalGroups} issue groups omitted; totals include all failures.`, wrap: true },
-        ...(omittedRunnerErrors > 0 ? [{ type: "TextBlock", text: `${omittedRunnerErrors} runner issues omitted to fit the payload limit.`, wrap: true } satisfies CeoTextBlock] : []),
-      ];
+}
+
+function largestFit(limit: number, attempt: (listed: number) => string | undefined): string | undefined {
+  let low = 0;
+  let high = limit;
+  let best: string | undefined;
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const serialized = attempt(middle);
+    if (serialized) {
+      best = serialized;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
     }
   }
-  const serialized = serialize(body, cardActions);
-  if (Buffer.byteLength(serialized, "utf8") > budget) throw new Error("CEO health summary exceeds payload budget");
-  return serialized;
+  return best;
+}
+
+export function buildCeoHealthMessage(
+  summary: HealthSummary,
+  options: CeoDisplayOptions,
+  context: HealthRunContext,
+  mappings: CeoIssueMapping[],
+  webhookUrl?: string
+): string {
+  const clean = cleaner(options, webhookUrl);
+  const groups = collectGroups(summary, options, context, mappings, clean);
+  const overview = overviewEntries(summary, options, context, groups.length, clean);
+  const results = resultActions(options, webhookUrl);
+  const budget = options.maxPayloadBytes ?? 26000;
+  const visibleRows = options.ceoVisibleRows ?? 7;
+  const fitting = (body: CardElement[], actions: CardElement[]): string | undefined => {
+    const serialized = serializeCard(body, actions);
+    return Buffer.byteLength(serialized, "utf8") <= budget ? serialized : undefined;
+  };
+  const actionChoices = results.length ? [results, []] : [[]];
+  // Merge the smallest groups into an "Other errors" row before dropping the results link.
+  for (const actions of actionChoices) {
+    const attempt = (listed: number) => fitting([...overview, ...tableElements(rowsFor(groups, listed), visibleRows)], actions);
+    const serialized = attempt(groups.length) ?? largestFit(groups.length - 1, attempt);
+    if (serialized) return serialized;
+  }
+  if (groups.length) {
+    const note = `${groups.length} error group${groups.length === 1 ? "" : "s"} omitted to fit the message size limit; totals include all failures.`;
+    for (const actions of actionChoices) {
+      const serialized = fitting([...overview, { type: "TextBlock", text: note, wrap: true }], actions);
+      if (serialized) return serialized;
+    }
+  }
+  throw new Error("CEO health summary exceeds payload budget");
+}
+
+const unmappedInstructions = "These error groups matched no CEO mapping rule. To categorize one, copy its rule into the rules array of your " +
+  "ceoMappingsFile, replace rootCause and action with the confirmed root cause and follow-up action, and combine related rules " +
+  "by merging their match strings. Categorized errors leave this list on the next run.";
+
+export function buildCeoUnmappedReport(
+  summary: HealthSummary,
+  options: HealthDisplayOptions,
+  context: HealthRunContext,
+  mappings: CeoIssueMapping[],
+  webhookUrl?: string
+): CeoUnmappedReport {
+  const groups = collectGroups(summary, options, context, mappings, cleaner(options, webhookUrl));
+  // Built-in ids stay reserved even when disabled, so a pasted stub never collides with an override entry.
+  const used = new Set([...defaultCeoMappings, ...mappings].map(rule => rule.id.toLowerCase()));
+  const uncategorized = groups.flatMap(group => {
+    const details = group.uncategorized;
+    if (!details) return [];
+    const base = group.label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+/, "").slice(0, 60).replace(/-+$/, "") || "error";
+    let id = base;
+    for (let suffix = 2; used.has(id); suffix += 1) id = `${base}-${suffix}`;
+    used.add(id);
+    return [{
+      count: group.count,
+      error: details.error,
+      examples: details.examples,
+      rule: {
+        id,
+        match: details.matches.length ? details.matches : [clipUnits(group.label.toLowerCase(), 200)],
+        label: group.label,
+        rootCause: notCategorized,
+        action: group.action,
+      },
+    }];
+  });
+  return { instructions: unmappedInstructions, uncategorized };
 }

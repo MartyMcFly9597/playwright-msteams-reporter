@@ -8,7 +8,7 @@ export interface HealthDisplayOptions {
   title?: string;
   /** Optional environment label prefixed to the card heading. */
   environment?: string;
-  /** Maximum failed-test detail groups to include. Defaults to 5; valid range is 0 to 100. */
+  /** Maximum failed-test detail groups to include in the developer card. Defaults to 5; valid range is 0 to 100. */
   maxTests?: number;
   /** Maximum serialized webhook envelope size in UTF-8 bytes. Defaults to 26000; valid range is 4096 to 26000. */
   maxPayloadBytes?: number;
@@ -163,7 +163,7 @@ function escapeMarkdownLine(line: string): string {
   return escaped;
 }
 
-function escapeMarkdown(value: string): string {
+export function escapeMarkdown(value: string): string {
   return value.split("\n").map(line => {
     return escapeMarkdownLine(line);
   }).join("\n");

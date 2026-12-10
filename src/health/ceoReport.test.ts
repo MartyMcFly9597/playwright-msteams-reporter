@@ -3,286 +3,383 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Suite } from "@playwright/test/reporter";
 import { aggregateHealth, compileCategories } from "./aggregate";
-import { buildCeoHealthMessage, loadCeoMappings } from "./ceoReport";
+import { buildCeoHealthMessage, buildCeoUnmappedReport, loadCeoMappings } from "./ceoReport";
+import type { HealthRunContext } from "./render";
+
+interface TestOptions { outcome?: string; expectedStatus?: string; status?: string; annotations?: string[] }
+interface CardElement {
+  type: string;
+  id?: string;
+  isVisible?: boolean;
+  text?: string;
+  weight?: string;
+  items?: CardElement[];
+  columns?: unknown[];
+  firstRowAsHeader?: boolean;
+  rows?: { cells: { items: CardElement[] }[] }[];
+  actions?: unknown[];
+}
+
+const failure = (id: string, message?: string, options: TestOptions = {}) => ({
+  id,
+  titlePath: () => ["Smoke", id],
+  outcome: () => options.outcome ?? "unexpected",
+  expectedStatus: options.expectedStatus ?? "passed",
+  results: [{
+    status: options.status ?? "failed",
+    annotations: (options.annotations ?? []).map(type => ({ type })),
+    errors: message === undefined ? [] : [{ message }],
+  }],
+});
+const summaryOf = (...tests: ReturnType<typeof failure>[]) =>
+  aggregateHealth({ allTests: () => tests } as unknown as Suite, compileCategories());
+const run = (overrides: Partial<HealthRunContext> = {}): HealthRunContext => ({
+  status: "failed", duration: 1000, errors: [], ...overrides,
+});
+// Letters keep generated messages distinct; digits would be normalized into one group.
+const name = (index: number) => String.fromCharCode(97 + Math.floor(index / 26), 97 + (index % 26));
+const distinct = (count: number, prefix = "Distinct failure") =>
+  Array.from({ length: count }, (_, index) => failure(`t-${name(index)}`, `${prefix} ${name(index)}`));
+
+const contentOf = (body: string) => JSON.parse(body).attachments[0].content as { version: string; body: CardElement[]; actions: unknown[] };
+const walk = (elements: CardElement[]): CardElement[] => elements.flatMap(element => [element, ...walk(element.items ?? [])]);
+const tablesOf = (body: string) => walk(contentOf(body).body).filter(element => element.type === "Table");
+const rowsOf = (body: string) => tablesOf(body).flatMap(table => (table.rows ?? [])
+  .map(row => row.cells.map(cell => cell.items.map(item => item.text).join("\n"))));
+const plain = (text: string) => text.replace(/\\([\s\S])/g, "$1");
+const groupRows = (body: string) => rowsOf(body).slice(1).map(row => row.map(plain));
+const textOf = (body: string) => contentOf(body).body
+  .filter(element => element.type === "TextBlock").map(element => element.text).join("\n");
+const countOf = (label: string) => Number(/\((\d+)\)$/.exec(label)?.[1]);
+
+function withMappingsFile(document: unknown, check: (path: string) => void): void {
+  const directory = mkdtempSync(join(tmpdir(), "ceo-health-mappings-"));
+  try {
+    const path = join(directory, "mappings.json");
+    writeFileSync(path, JSON.stringify(document));
+    check(path);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
 
 describe("CEO health report", () => {
-  it("loads starter mappings and lets app rules extend, override, or disable them", () => {
+  it("loads built-in root causes and accepts impact as an alias for rootCause", () => {
     const defaults = loadCeoMappings();
-    const defaultRule = defaults[0];
-    const directory = mkdtempSync(join(tmpdir(), "ceo-health-mappings-"));
-    const configPath = join(directory, "mappings.json");
-    try {
-      writeFileSync(configPath, JSON.stringify({ rules: [
-        { id: defaultRule.id, impact: "Updated impact for {count} checks." },
-        { id: "app-specific", match: ["seeded record missing"], label: "Seeded data", impact: "Affected {count} checks.", action: "Re-seed the test data." },
-        { id: defaults[1].id, enabled: false },
-      ] }));
-      const mappings = loadCeoMappings(configPath);
-      expect(mappings.find(rule => rule.id === defaultRule.id)?.impact).toBe("Updated impact for {count} checks.");
-      expect(mappings.some(rule => rule.id === "app-specific")).toBe(true);
-      expect(mappings.some(rule => rule.id === defaults[1].id)).toBe(false);
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
+    for (const rule of defaults) {
+      expect(rule.rootCause).toEqual(expect.any(String));
+      expect(rule).not.toHaveProperty("impact");
     }
-  });
-
-  it("groups configured impact and action counts and marks unmatched errors unconfirmed", () => {
-    const makeTest = (id: string, error: string, outcome = "unexpected") => ({
-      id,
-      titlePath: () => ["Smoke", id],
-      outcome: () => outcome,
-      expectedStatus: "passed",
-      results: [{
-        status: outcome === "unexpected" ? "failed" : "passed",
-        annotations: [],
-        errors: [{ message: error }],
-      }],
+    withMappingsFile({ rules: [
+      { id: defaults[0].id, impact: "Legacy impact wording." },
+      { id: defaults[1].id, rootCause: "Updated root cause." },
+      { id: defaults[2].id, enabled: false },
+      { id: "new-root-cause", match: ["alpha"], label: "Alpha", rootCause: "Alpha cause.", action: "Fix alpha." },
+      { id: "new-impact", match: ["beta"], label: "Beta", impact: "Beta cause.", action: "Fix beta." },
+    ] }, path => {
+      const mappings = loadCeoMappings(path);
+      const byId = new Map(mappings.map(rule => [rule.id, rule]));
+      expect(byId.get(defaults[0].id)?.rootCause).toBe("Legacy impact wording.");
+      expect(byId.get(defaults[1].id)?.rootCause).toBe("Updated root cause.");
+      expect(byId.has(defaults[2].id)).toBe(false);
+      expect(byId.get("new-root-cause")?.rootCause).toBe("Alpha cause.");
+      expect(byId.get("new-impact")?.rootCause).toBe("Beta cause.");
+      expect(mappings.some(rule => "impact" in rule)).toBe(false);
     });
-    const suite = { allTests: () => [
-      makeTest("locked-1", "Test account is locked"),
-      makeTest("locked-2", "Test account is locked"),
-      makeTest("unknown", "Unexpected validation response: password=PRIVATE_VALUE"),
-      makeTest("passed", "", "expected"),
-    ] } as unknown as Suite;
-    const summary = aggregateHealth(suite, compileCategories());
-    const mappings = [{
+  });
+
+  it.each([
+    { id: "no-cause", match: ["gamma"], label: "Gamma", action: "Fix gamma." },
+    { id: "empty-cause", match: ["gamma"], label: "Gamma", rootCause: " ", action: "Fix gamma." },
+    { id: "bad-impact", match: ["gamma"], label: "Gamma", impact: 5, action: "Fix gamma." },
+  ])("rejects rule $id without a valid root cause", rule => {
+    withMappingsFile({ rules: [rule] }, path => {
+      expect(() => loadCeoMappings(path)).toThrow("Invalid CEO mapping configuration");
+    });
+  });
+
+  it("renders one table row per error group with root cause and follow-up action", () => {
+    const summary = summaryOf(
+      failure("locked-1", "Test account is locked"),
+      failure("locked-2", "Test account is locked"),
+      failure("unknown", "Unexpected validation response: password=PRIVATE_VALUE"),
+      failure("passed", undefined, { outcome: "expected", status: "passed" }),
+    );
+    const body = buildCeoHealthMessage(summary, { title: "Smoke", environment: "QA" }, run({ duration: 7_300 }), [{
       id: "locked-account", match: ["test account is locked"], label: "Locked test accounts",
-      impact: "Sign-in checks affected: {count}.", action: "Unlock or replace the test accounts.",
-    }];
+      rootCause: "Test accounts were locked for {count} checks.", action: "Unlock or replace the test accounts.",
+    }]);
+    const content = contentOf(body);
+    const [table] = tablesOf(body);
 
-    const card = JSON.parse(buildCeoHealthMessage(summary, {
-      title: "Smoke", environment: "QA",
-    }, { status: "failed", duration: 7_300, errors: [] }, mappings));
-    const text = card.attachments[0].content.body.map((entry: { text: string }) => entry.text).join("\n");
-
-    expect(text).toContain("QA - Smoke");
-    expect(text).toContain("1 expected; 3 unexpected; 0 flaky; 0 skipped; 4 total");
-    expect(text).toContain("Locked test accounts \\(2\\)");
-    expect(text).toContain("Sign-in checks affected: 2.");
-    expect(text).toContain("Unlock or replace the test accounts.");
-    expect(text).toContain("Cause unconfirmed");
-    expect(text).toContain("Review the detailed test report.");
-    expect(text).not.toContain("PRIVATE_VALUE");
+    expect(content.version).toBe("1.6");
+    expect(textOf(body)).toContain("QA - Smoke");
+    expect(textOf(body)).toContain("1 expected; 3 unexpected; 0 flaky; 0 skipped; 4 total. Run failed in 7s.");
+    expect(table).toMatchObject({ firstRowAsHeader: true, columns: [{ width: 2 }, { width: 3 }, { width: 3 }] });
+    expect(table.rows?.[0].cells.map(cell => cell.items[0].weight)).toEqual(["Bolder", "Bolder", "Bolder"]);
+    expect(rowsOf(body).map(row => row.map(plain))).toEqual([
+      ["Error group", "Root cause", "Follow-up action"],
+      ["Locked test accounts (2)", "Test accounts were locked for 2 checks.", "Unlock or replace the test accounts."],
+      ["Unexpected validation response: password: <redacted> (1)", "Not yet categorized", "Review the detailed test report."],
+    ]);
+    expect(body).not.toContain("PRIVATE_VALUE");
+    expect(content.body.some(element => element.type === "ActionSet")).toBe(false);
   });
 
-  it("groups unexpected passes separately instead of applying failure mappings", () => {
-    const suite = { allTests: () => [{
-      id: "login",
-      titlePath: () => ["User login failed"],
-      outcome: () => "unexpected",
-      expectedStatus: "failed",
-      results: [{ status: "passed", annotations: [], errors: [] }],
-    }] } as unknown as Suite;
-    const summary = aggregateHealth(suite, compileCategories());
-    const mappings = [{
-      id: "login", match: ["login failed"], label: "User sign-in",
-      impact: "Checks could not sign in: {count}.", action: "Reset the test account.",
-    }];
+  it("groups unexpected passes in their own row instead of applying failure rules", () => {
+    const summary = summaryOf(failure("login failed", undefined, { expectedStatus: "failed", status: "passed" }));
+    const body = buildCeoHealthMessage(summary, {}, run(), [{
+      id: "login", match: ["login failed"], label: "User sign-in", rootCause: "Sign-in failed.", action: "Reset the test account.",
+    }]);
 
-    const text = JSON.parse(buildCeoHealthMessage(summary, {}, { status: "failed", duration: 1000, errors: [] }, mappings))
-      .attachments[0].content.body.map((entry: { text: string }) => entry.text).join("\n");
-
-    expect(text).not.toContain("could not sign in");
-    expect(text).not.toContain("Reset the test account");
-    expect(text).not.toContain("Cause unconfirmed");
-    expect(text).toContain("Unexpected passes \\(1\\)");
-    expect(text).toContain("Tests expected to fail passed: 1.");
-    expect(text).toContain("Next: Review whether the expected failure is still correct.");
+    expect(groupRows(body)).toEqual([
+      ["Unexpected passes (1)", "Tests marked as expected to fail passed.", "Review whether the expected failure is still correct."],
+    ]);
   });
 
-  it("limits CEO issue groups by maxTests and reports every omitted group", () => {
-    const suite = { allTests: () => [0, 1, 2, 3].map(index => ({
-      id: `failure-${index}`,
-      titlePath: () => ["Smoke", `failure-${index}`],
-      outcome: () => "unexpected",
-      expectedStatus: "passed",
-      results: [{ status: "failed", annotations: [], errors: [{ message: `issue-${index}` }] }],
-    })) } as unknown as Suite;
-    const summary = aggregateHealth(suite, compileCategories());
-    const render = (maxTests: number) => JSON.parse(buildCeoHealthMessage(
-      summary, { maxTests }, { status: "failed", duration: 1000, errors: [] }, [],
-    )).attachments[0].content.body.map((entry: { text: string }) => entry.text).join("\n");
-    const oneGroup = render(1);
-    const noGroups = render(0);
+  it.each([
+    ["Error: Failed to open settings: locator.click: Timeout 30000ms exceeded.", "Failed to open settings"],
+    ["Test timeout of 30000ms exceeded.", "Test timed out"],
+    ["Error: expect(locator).toBeVisible() failed\n\nLocator: getByRole('button')", "Expected page element was not visible"],
+    ["Error: Timed out 5000ms waiting for expect(locator).toBeVisible()", "Expected page element was not visible"],
+    ["Error: expect(locator).not.toBeVisible() failed", "Page element was unexpectedly visible"],
+    ["Error: expect(locator).toHaveText(expected) failed", "Page showed unexpected text"],
+    ["Error: expect(page).toHaveURL(expected) failed", "Page was at an unexpected address"],
+    ["Error: expect(received).toBe(expected) // Object.is equality", "Value check failed"],
+    ["Error: expect(locator).toHaveAttribute(expected) failed", "Check failed (toHaveAttribute)"],
+    ["TimeoutError: locator.waitFor: Timeout 15000ms exceeded.", "Page element did not appear in time"],
+    ["Error: locator.click: Timeout 30000ms exceeded.", "Could not interact with a page element in time"],
+    ["Error: locator.fill: Timeout 30000ms exceeded.", "Could not enter data into a page element in time"],
+    ["Error: page.goto: Timeout 30000ms exceeded.", "Page did not load in time"],
+    ["Error: page.waitForResponse: Timeout 30000ms exceeded.", "Expected network activity did not happen in time"],
+    ["Error: page.goto: net::ERR_NAME_NOT_RESOLVED at https://app.acme.example/", "Page could not be reached (net::ERR_NAME_NOT_RESOLVED)"],
+    ["Error: locator.click: Target page, context or browser has been closed", "Browser closed unexpectedly"],
+    ["Error: locator.click: Error: strict mode violation: getByRole('button') resolved to 2 elements", "More than one page element matched"],
+    ["\u274C \uD83D\uDD25 Checkout total did not update.", "Checkout total did not update"],
+    ["", "Failed without an error message"],
+  ])("names uncategorized error %j as %j", (message, expected) => {
+    const body = buildCeoHealthMessage(summaryOf(failure("a", message)), {}, run(), []);
 
-    expect(oneGroup).toContain("Other issue \\(1\\)");
-    expect(oneGroup).not.toContain("Other issue \\(2\\)");
-    expect(oneGroup).toContain("3 additional issue groups omitted");
-    expect(noGroups).not.toContain("Other issue \\(");
-    expect(noGroups).toContain("4 additional issue groups omitted");
+    expect(groupRows(body)).toEqual([[`${expected} (1)`, "Not yet categorized", "Review the detailed test report."]]);
   });
 
-  it("keeps configured CEO details within the payload budget", () => {
-    const suite = { allTests: () => [0, 1, 2, 3].map(index => ({
-      id: `failure-${index}`,
-      titlePath: () => ["Smoke", `failure-${index}`],
-      outcome: () => "unexpected",
-      expectedStatus: "passed",
-      results: [{ status: "failed", annotations: [], errors: [{ message: `issue-${index}` }] }],
-    })) } as unknown as Suite;
-    const summary = aggregateHealth(suite, compileCategories());
-    const mappings = [0, 1, 2, 3].map(index => ({
-      id: `issue-${index}`,
-      match: [`issue-${index}`],
-      label: `Issue ${index}`,
-      impact: "🚀".repeat(200),
-      action: "🧭".repeat(200),
-    }));
-    const body = buildCeoHealthMessage(summary, { maxPayloadBytes: 4096 }, {
-      status: "failed", duration: 1000, errors: [],
-    }, mappings);
+  it("keeps numbers in error messages from splitting groups", () => {
+    const summary = summaryOf(failure("a", "Widget 12 not found"), failure("b", "Widget 345 not found"));
+
+    expect(groupRows(buildCeoHealthMessage(summary, {}, run(), []))).toEqual([
+      ["Widget 12 not found (2)", "Not yet categorized", "Review the detailed test report."],
+    ]);
+  });
+
+  it("shows seven rows and reveals the rest with a toggle", () => {
+    const body = buildCeoHealthMessage(summaryOf(...distinct(9)), {}, run(), []);
+    const content = contentOf(body);
+    const [visible, hidden] = tablesOf(body);
+    const byId = (id: string) => content.body.find(element => element.id === id);
+    const targetElements = ["ceo-more-rows", "ceo-show-more", "ceo-show-less"];
+
+    expect(visible.rows).toHaveLength(8);
+    expect(hidden).toMatchObject({ firstRowAsHeader: false, columns: visible.columns });
+    expect(hidden.rows).toHaveLength(2);
+    expect(byId("ceo-more-rows")).toMatchObject({ type: "Container", isVisible: false, items: [hidden] });
+    expect(byId("ceo-show-more")).toEqual({ type: "ActionSet", id: "ceo-show-more", actions: [
+      { type: "Action.ToggleVisibility", title: "Show all 9 error groups", targetElements },
+    ] });
+    expect(byId("ceo-show-less")).toEqual({ type: "ActionSet", id: "ceo-show-less", isVisible: false, actions: [
+      { type: "Action.ToggleVisibility", title: "Show fewer", targetElements },
+    ] });
+    expect(groupRows(body).map(row => row[0])).toEqual(Array.from({ length: 9 }, (_, index) => `Distinct failure ${name(index)} (1)`));
+  });
+
+  it("uses ceoVisibleRows and omits the toggle when every group is visible", () => {
+    const custom = buildCeoHealthMessage(summaryOf(...distinct(4)), { ceoVisibleRows: 2 }, run(), []);
+    const allVisible = buildCeoHealthMessage(summaryOf(...distinct(7)), {}, run(), []);
+
+    expect(tablesOf(custom).map(table => table.rows?.length)).toEqual([3, 2]);
+    expect(tablesOf(allVisible)).toHaveLength(1);
+    expect(allVisible).not.toContain("Action.ToggleVisibility");
+  });
+
+  it("merges the smallest groups into an Other errors row to fit the payload budget", () => {
+    const body = buildCeoHealthMessage(summaryOf(...distinct(40, "A long synthetic failure message that needs room in the card")), {
+      maxPayloadBytes: 4096, linkToResultsUrl: "https://reports.acme.example/run",
+    }, run(), []);
+    const rows = groupRows(body);
 
     expect(Buffer.byteLength(body, "utf8")).toBeLessThanOrEqual(4096);
-    expect(body).toContain("issue groups omitted");
+    expect(rows.length).toBeGreaterThan(1);
+    expect(rows.at(-1)).toEqual([expect.stringMatching(/^Other errors \(\d+\)$/), expect.stringMatching(/^\d+ more error groups\.$/), "Review the detailed test report."]);
+    expect(rows.reduce((sum, row) => sum + countOf(row[0]), 0)).toBe(40);
+    expect(contentOf(body).actions).toHaveLength(1);
+  });
+
+  it("keeps large configured texts within the payload budget", () => {
+    const summary = summaryOf(...[0, 1, 2, 3].map(index => failure(`t-${index}`, `issue-${name(index)}`)));
+    const mappings = [0, 1, 2, 3].map(index => ({
+      id: `issue-${name(index)}`, match: [`issue-${name(index)}`], label: `Issue ${name(index)}`,
+      rootCause: "\uD83D\uDE80".repeat(250), action: "\uD83E\uDDED".repeat(250),
+    }));
+    const body = buildCeoHealthMessage(summary, { maxPayloadBytes: 4096 }, run(), mappings);
+    const rows = groupRows(body);
+
+    expect(Buffer.byteLength(body, "utf8")).toBeLessThanOrEqual(4096);
+    expect(rows.at(-1)?.[0]).toMatch(/^Other errors \(\d+\)$/);
+    expect(rows.reduce((sum, row) => sum + countOf(row[0]), 0)).toBe(4);
   });
 
   it("uses Playwright expected and unexpected outcome names", () => {
-    const suite = { allTests: () => [{
-      id: "expected-failure",
-      titlePath: () => ["expected failure"],
-      outcome: () => "expected",
-      expectedStatus: "failed",
-      results: [{ status: "failed", annotations: [], errors: [{ message: "Expected failure" }] }],
-    }] } as unknown as Suite;
-    const summary = aggregateHealth(suite, compileCategories());
-    const body = buildCeoHealthMessage(summary, {}, { status: "passed", duration: 1000, errors: [] }, []);
-    const text = JSON.parse(body).attachments[0].content.body.map((entry: { text: string }) => entry.text).join("\n");
+    const summary = summaryOf(failure("expected-failure", "Expected failure", { outcome: "expected", expectedStatus: "failed" }));
+    const text = textOf(buildCeoHealthMessage(summary, {}, run({ status: "passed" }), []));
 
     expect(text).toContain("1 expected; 0 unexpected");
     expect(text).not.toContain("1 passed; 0 failed");
   });
 
   it("reports signal evidence on passing tests instead of showing an all-clear", () => {
-    const suite = { allTests: () => [{
-      id: "signal-on-pass",
-      titlePath: () => ["signal on pass"],
-      outcome: () => "expected",
-      expectedStatus: "passed",
-      results: [{ status: "passed", annotations: [{ type: "env-signal:sso-denied" }], errors: [] }],
-    }] } as unknown as Suite;
-    const summary = aggregateHealth(suite, compileCategories());
-    const body = buildCeoHealthMessage(summary, {}, { status: "passed", duration: 1000, errors: [] }, []);
-    const text = JSON.parse(body).attachments[0].content.body.map((entry: { text: string }) => entry.text).join("\n");
+    const summary = summaryOf(failure("signal-on-pass", undefined, {
+      outcome: "expected", status: "passed", annotations: ["env-signal:sso-denied"],
+    }));
+    const body = buildCeoHealthMessage(summary, {}, run({ status: "passed" }), []);
 
-    expect(text).toContain("Signal evidence observed");
-    expect(text).not.toContain("No failed tests or reported issues.");
+    expect(textOf(body)).toContain("Signal evidence observed");
+    expect(textOf(body)).not.toContain("No failed tests or reported issues.");
+    expect(tablesOf(body)).toHaveLength(0);
   });
 
   it("matches only prefixed, non-noise signal kinds", () => {
-    const suite = { allTests: () => [
-      {
-        id: "wrong-prefix",
-        titlePath: () => ["wrong prefix"],
-        outcome: () => "unexpected",
-        expectedStatus: "passed",
-        results: [{ status: "failed", annotations: [{ type: "env-signal:http-5xx" }], errors: [] }],
-      },
-      {
-        id: "noise",
-        titlePath: () => ["noise"],
-        outcome: () => "unexpected",
-        expectedStatus: "passed",
-        results: [{ status: "failed", annotations: [{ type: "signal:ambient" }], errors: [] }],
-      },
-    ] } as unknown as Suite;
-    const summary = aggregateHealth(suite, compileCategories([{ name: "Ambient", kinds: ["ambient"], noise: true }]), "signal:");
-    const mappings = [
-      { id: "http", match: ["env-signal:http-5xx"], label: "Backend outage", impact: "Outage", action: "Investigate." },
-      { id: "ambient", match: ["signal:ambient"], label: "Ambient signal", impact: "Noise", action: "Ignore." },
+    const tests = [
+      failure("wrong-prefix", undefined, { annotations: ["env-signal:http-5xx"] }),
+      failure("noise", undefined, { annotations: ["signal:ambient"] }),
     ];
-    const body = buildCeoHealthMessage(summary, {}, { status: "failed", duration: 1000, errors: [] }, mappings);
-    const text = JSON.parse(body).attachments[0].content.body.map((entry: { text: string }) => entry.text).join("\n");
+    const summary = aggregateHealth({ allTests: () => tests } as unknown as Suite,
+      compileCategories([{ name: "Ambient", kinds: ["ambient"], noise: true }]), "signal:");
+    const body = buildCeoHealthMessage(summary, {}, run(), [
+      { id: "http", match: ["env-signal:http-5xx"], label: "Backend outage", rootCause: "Outage.", action: "Investigate." },
+      { id: "ambient", match: ["signal:ambient"], label: "Ambient signal", rootCause: "Noise.", action: "Ignore." },
+    ]);
 
-    expect(text).not.toContain("Backend outage");
-    expect(text).not.toContain("Ambient signal");
-    expect(text.match(/Other issue/g)).toHaveLength(2);
+    expect(groupRows(body)).toEqual([
+      ["Failed without an error message (2)", "Not yet categorized", "Review the detailed test report."],
+    ]);
   });
 
-  it("sanitizes configured labels and escapes diagnostic Markdown", () => {
-    const suite = { allTests: () => [
-      {
-        id: "mapped",
-        titlePath: () => ["mapped"],
-        outcome: () => "unexpected",
-        expectedStatus: "passed",
-        results: [{ status: "failed", annotations: [], errors: [{ message: "match-rule" }] }],
-      },
-      {
-        id: "unmapped",
-        titlePath: () => ["unmapped"],
-        outcome: () => "unexpected",
-        expectedStatus: "passed",
-        results: [{ status: "failed", annotations: [], errors: [{ message: "[Open report](https://example.test)" }] }],
-      },
-    ] } as unknown as Suite;
-    const summary = aggregateHealth(suite, compileCategories());
+  it("sanitizes configured texts and escapes Markdown in every cell", () => {
+    const summary = summaryOf(failure("mapped", "match-rule"), failure("unmapped", "[Open report](https://example.test)"));
     const body = buildCeoHealthMessage(summary, {
       sanitizeText: value => value.replace(/private/gi, "masked"),
-    }, { status: "failed", duration: 1000, errors: [] }, [{
-      id: "mapped", match: ["match-rule"], label: "private [label]", impact: "Impact", action: "Review.",
+    }, run(), [{
+      id: "mapped", match: ["match-rule"], label: "private [label]", rootCause: "Private *cause*", action: "Review.",
     }]);
-    const text = JSON.parse(body).attachments[0].content.body.map((entry: { text: string }) => entry.text).join("\n");
+    const cells = rowsOf(body).flat();
 
-    expect(text).toContain("masked \\[label\\] \\(1\\)");
-    expect(text).toContain("\\[Open report\\]\\(https://example.test\\)");
-    expect(text).not.toContain("[Open report](https://example.test)");
-    expect(text).not.toContain("private");
+    expect(cells).toContain("masked \\[label\\] \\(1\\)");
+    expect(cells).toContain("masked \\*cause\\*");
+    expect(cells.some(cell => cell.startsWith("\\[Open report\\]\\(https://example.test"))).toBe(true);
+    expect(cells.join("\n")).not.toContain("[Open report](");
+    expect(body.toLowerCase()).not.toContain("private");
   });
 
-  it("preserves the count suffix when a mapping label reaches its maximum length", () => {
-    const suite = { allTests: () => [{
-      id: "mapped",
-      titlePath: () => ["mapped"],
-      outcome: () => "unexpected",
-      expectedStatus: "passed",
-      results: [{ status: "failed", annotations: [], errors: [{ message: "match-rule" }] }],
-    }] } as unknown as Suite;
-    const summary = aggregateHealth(suite, compileCategories());
-    const body = buildCeoHealthMessage(summary, {}, {
-      status: "failed", duration: 1000, errors: [],
-    }, [{
-      id: "mapped", match: ["match-rule"], label: "L".repeat(160), impact: "Impact", action: "Review.",
+  it("keeps the count suffix when a rule label reaches its maximum length", () => {
+    const body = buildCeoHealthMessage(summaryOf(failure("mapped", "match-rule")), {}, run(), [{
+      id: "mapped", match: ["match-rule"], label: "L".repeat(160), rootCause: "Cause.", action: "Review.",
     }]);
-    const label = JSON.parse(body).attachments[0].content.body
-      .map((entry: { text: string }) => entry.text)
-      .find((text: string) => text.startsWith("L"));
+    const label = rowsOf(body)[1][0];
 
     expect(label).toHaveLength(160);
     expect(label).toMatch(/\\\(1\\\)$/);
   });
 
-  it("counts runner errors hidden by both display and storage caps", () => {
-    const summary = aggregateHealth({ allTests: () => [] } as unknown as Suite, compileCategories());
-    const body = buildCeoHealthMessage(summary, {}, {
-      status: "failed", duration: 1000, errors: Array.from({ length: 20 }, (_, index) => `error-${index}`), errorsOmitted: 3,
-    }, []);
-    const text = JSON.parse(body).attachments[0].content.body.map((entry: { text: string }) => entry.text).join("\n");
+  it("adds runner errors to matching rules and lists the rest as rows", () => {
+    const summary = summaryOf(failure("a", "Backend returned HTTP 500"));
+    const body = buildCeoHealthMessage(summary, {}, run({
+      errors: ["Worker crashed after HTTP 500", "Global setup failed: seed script exited"], errorsOmitted: 3,
+    }), [{ id: "backend", match: ["http 500"], label: "Backend errors", rootCause: "Server error.", action: "Check the service." }]);
 
-    expect(text).toContain("21 additional runner issues omitted.");
+    expect(groupRows(body)).toEqual([
+      ["Run errors not recorded (3)", "The run reported more errors than the reporter keeps.", "Review the test run log."],
+      ["Backend errors (2)", "Server error.", "Check the service."],
+      ["Global setup failed: seed script exited (1)", "Not yet categorized", "Review the test run log."],
+    ]);
   });
 
-  it("does not sanitize runner errors again when they are already sanitized", () => {
-    const summary = aggregateHealth({ allTests: () => [] } as unknown as Suite, compileCategories());
+  it("does not sanitize stored runner errors again", () => {
     const sanitizer = jest.fn((value: string) => value.replace("worker", "changed"));
-    const error = "worker \\[1\\]";
-    const body = buildCeoHealthMessage(summary, { sanitizeText: sanitizer }, {
-      status: "failed", duration: 1000, errors: [error], errorsSanitized: true,
-    }, []);
-    const text = JSON.parse(body).attachments[0].content.body.map((entry: { text: string }) => entry.text).join("\n");
+    const body = buildCeoHealthMessage(summaryOf(), { sanitizeText: sanitizer }, run({
+      errors: ["worker \\[1\\]"], errorsSanitized: true,
+    }), []);
 
-    expect(text).toContain(`Runner issue: ${error} (cause unconfirmed).`);
+    expect(rowsOf(body)[1][0]).toBe("worker \\[1\\] \\(1\\)");
     expect(sanitizer.mock.calls.some(([value]) => value.includes("worker"))).toBe(false);
   });
 
-  it("keeps fallback cards within the byte budget when runner errors are large", () => {
-    const summary = aggregateHealth({ allTests: () => [] } as unknown as Suite, compileCategories());
-    const body = buildCeoHealthMessage(summary, {
-      title: "🚀".repeat(160), environment: "🧭".repeat(160), maxPayloadBytes: 4096,
-    }, {
-      status: "failed", duration: 1000, errors: ["🧨".repeat(300), "🔑".repeat(300)],
-    }, []);
+  it("keeps large runner errors within the payload budget", () => {
+    const errors = Array.from({ length: 20 }, (_, index) => `${name(index)} ${"\uD83E\uDDE8".repeat(290)}`);
+    const body = buildCeoHealthMessage(summaryOf(), {
+      title: "\uD83D\uDE80".repeat(160), environment: "\uD83E\uDDED".repeat(160), maxPayloadBytes: 4096,
+    }, run({ errors }), []);
+    const rows = groupRows(body);
 
     expect(Buffer.byteLength(body, "utf8")).toBeLessThanOrEqual(4096);
-    expect(body).toContain("runner issues omitted");
+    expect(rows.at(-1)?.[0]).toMatch(/^Other errors \(\d+\)$/);
+    expect(rows.reduce((sum, row) => sum + countOf(row[0]), 0)).toBe(20);
+  });
+
+  it("lists uncategorized groups with rules that categorize them on the next run", () => {
+    const summary = summaryOf(
+      failure("a", "Error: Failed to open settings: locator.click: Timeout 30000ms exceeded."),
+      failure("b", "Error: Failed to open settings: locator.click: Timeout 15000ms exceeded."),
+      failure("c", "TimeoutError: locator.waitFor: Timeout 15000ms exceeded."),
+      failure("d", "Widget 12 not found"),
+      failure("e"),
+      failure("f", "Backend returned HTTP 500"),
+    );
+    const context = run({ errors: ["Global setup failed: seed script exited"] });
+    const mappings = loadCeoMappings();
+    const report = buildCeoUnmappedReport(summary, {}, context, mappings);
+
+    expect(report.instructions).toContain("ceoMappingsFile");
+    expect(report.uncategorized[0]).toEqual({
+      count: 2,
+      error: "Error: Failed to open settings: locator.click: Timeout 30000ms exceeded.",
+      examples: ["Smoke > a", "Smoke > b"],
+      rule: {
+        id: "failed-to-open-settings", match: ["failed to open settings"], label: "Failed to open settings",
+        rootCause: "Not yet categorized", action: "Review the detailed test report.",
+      },
+    });
+    expect(report.uncategorized.map(entry => [entry.count, entry.rule.label, entry.rule.match])).toEqual([
+      [2, "Failed to open settings", ["failed to open settings"]],
+      [1, "Failed without an error message", ["smoke > e"]],
+      [1, "Global setup failed: seed script exited", ["global setup failed: seed script exited"]],
+      [1, "Page element did not appear in time", ["locator.waitfor: timeout"]],
+      [1, "Widget 12 not found", ["widget 12 not found"]],
+    ]);
+    expect(report.uncategorized[2]).toMatchObject({ examples: ["(test run error)"], rule: { action: "Review the test run log." } });
+
+    const edited = report.uncategorized.map(entry => ({ ...entry.rule, rootCause: `Known cause of ${entry.rule.label}.` }));
+    withMappingsFile({ rules: edited }, path => {
+      const next = loadCeoMappings(path);
+      const before = groupRows(buildCeoHealthMessage(summary, {}, context, mappings));
+      const after = groupRows(buildCeoHealthMessage(summary, {}, context, next));
+
+      expect(buildCeoUnmappedReport(summary, {}, context, next).uncategorized).toEqual([]);
+      expect(after.map(row => row[0])).toEqual(before.map(row => row[0]));
+      expect(after.some(row => row[1] === "Not yet categorized")).toBe(false);
+    });
+  });
+
+  it("gives stub rules unique ids that pass mapping validation", () => {
+    const summary = summaryOf(failure("a", "Widget failed!"), failure("b", "Widget failed?"), failure("c", "\uD83E\uDDE8\uD83E\uDDE8"));
+    const report = buildCeoUnmappedReport(summary, {}, run(), [
+      { id: "widget-failed", match: ["unrelated"], label: "Unrelated", rootCause: "Unrelated.", action: "Ignore." },
+    ]);
+    const ids = report.uncategorized.map(entry => entry.rule.id);
+
+    expect(ids).toHaveLength(3);
+    expect(new Set(ids).size).toBe(3);
+    expect(ids).toEqual(expect.arrayContaining(["widget-failed-2", "widget-failed-3", "error"]));
+    withMappingsFile({ rules: report.uncategorized.map(entry => entry.rule) }, path => {
+      expect(() => loadCeoMappings(path)).not.toThrow();
+    });
   });
 });

@@ -1,3 +1,5 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import type { FullConfig, FullResult, Reporter, Suite, TestError } from "@playwright/test/reporter";
 import type { MsTeamsReporterOptions } from ".";
 import { aggregateHealth, compileCategories } from "./health/aggregate";
@@ -5,9 +7,9 @@ import type { HealthCategory } from "./health/aggregate";
 import { compileErrorPatterns, defaultErrorPatterns, readErrorPatternsFile } from "./health/errorPatterns";
 import type { ErrorPattern } from "./health/errorPatterns";
 import { buildHealthMessage, sanitizeHealthText } from "./health/render";
-import type { HealthDisplayOptions } from "./health/render";
-import { buildCeoHealthMessage, loadCeoMappings } from "./health/ceoReport";
-import type { CeoIssueMapping } from "./health/ceoReport";
+import type { HealthRunContext } from "./health/render";
+import { buildCeoHealthMessage, buildCeoUnmappedReport, loadCeoMappings } from "./health/ceoReport";
+import type { CeoDisplayOptions, CeoIssueMapping } from "./health/ceoReport";
 import { resolveWebhookUrl } from "./utils/resolveWebhookUrl";
 import { resolveWebhookTimeout } from "./utils/resolveWebhookTimeout";
 import { sendWebhookMessage } from "./utils/sendWebhookMessage";
@@ -19,13 +21,15 @@ export type { CeoIssueMapping } from "./health/ceoReport";
 export type HealthReportType = "dev" | "ceo";
 
 /** Configuration for the optional health summary reporter. */
-export interface HealthReporterOptions extends HealthDisplayOptions, Pick<MsTeamsReporterOptions,
+export interface HealthReporterOptions extends CeoDisplayOptions, Pick<MsTeamsReporterOptions,
   "webhookUrl" | "webhookUrlEnv" | "webhookTimeoutMs" | "webhookType" | "quiet" | "debug" |
   "notifyOnSuccess" | "reportOnEmpty" | "shouldRun"> {
   /** Health card audience. Defaults to the existing developer report. */
   reportType?: HealthReportType;
   /** Optional JSON file that extends or overrides built-in CEO issue mappings. */
   ceoMappingsFile?: string;
+  /** Optional JSON file the CEO report overwrites on each run with uncategorized error groups and starter mapping rules. */
+  ceoUnmappedFile?: string;
   /** Disable this reporter without changing other reporters. Defaults to enabled. */
   enabled?: boolean;
   /** Prefix used to recognize Playwright annotations as environment-signal evidence. Defaults to `env-signal:`. */
@@ -37,9 +41,10 @@ export interface HealthReporterOptions extends HealthDisplayOptions, Pick<MsTeam
 }
 
 function validateLimitsAndEnums(options: HealthReporterOptions): void {
-  const { maxTests = 5, maxPayloadBytes = 26000, annotationPrefix = "env-signal:" } = options;
+  const { maxTests = 5, maxPayloadBytes = 26000, ceoVisibleRows = 7, annotationPrefix = "env-signal:" } = options;
   if (!Number.isInteger(maxTests) || maxTests < 0 || maxTests > 100 ||
       !Number.isInteger(maxPayloadBytes) || maxPayloadBytes < 4096 || maxPayloadBytes > 26000 ||
+      !Number.isInteger(ceoVisibleRows) || ceoVisibleRows < 1 || ceoVisibleRows > 100 ||
       typeof annotationPrefix !== "string" || !annotationPrefix || annotationPrefix.length > 100 ||
       (options.webhookType !== undefined && !["msteams", "powerautomate"].includes(options.webhookType)) ||
       (options.reportType !== undefined && !["dev", "ceo"].includes(options.reportType)) ||
@@ -67,9 +72,11 @@ function validateCallbacks(options: HealthReporterOptions): void {
 }
 
 function validateResultsLink(options: HealthReporterOptions): void {
-  if (options.ceoMappingsFile !== undefined &&
-      (typeof options.ceoMappingsFile !== "string" || !options.ceoMappingsFile.trim() || options.ceoMappingsFile.length > 2000)) {
-    throw new Error("Invalid health reporter options");
+  for (const name of ["ceoMappingsFile", "ceoUnmappedFile"] as const) {
+    const value = options[name];
+    if (value !== undefined && (typeof value !== "string" || !value.trim() || value.length > 2000)) {
+      throw new Error("Invalid health reporter options");
+    }
   }
   if (options.linkToResultsUrl !== undefined && !["string", "function"].includes(typeof options.linkToResultsUrl)) {
     throw new Error("Invalid health results URL");
@@ -150,20 +157,45 @@ export default class HealthReporter implements Reporter {
       (total === 0 && this.options.reportOnEmpty === true);
   }
 
-  private buildMessage(summary: ReturnType<typeof aggregateHealth>, result: FullResult): string {
-    const context = {
+  private runContext(result: FullResult): HealthRunContext {
+    return {
       status: result.status, duration: result.duration, errors: this.runnerErrors,
       errorsOmitted: this.runnerErrorsOmitted, errorsSanitized: true,
-    } as const;
+    };
+  }
+
+  private buildMessage(summary: ReturnType<typeof aggregateHealth>, result: FullResult): string {
+    const context = this.runContext(result);
     return this.options.reportType === "ceo"
       ? buildCeoHealthMessage(summary, this.options, context, this.ceoMappings, this.options.webhookUrl)
       : buildHealthMessage(summary, this.options, context, this.options.webhookUrl);
+  }
+
+  // Written on every CEO run, including clean ones, so entries from earlier runs do not linger.
+  private writeUnmappedFile(summary: ReturnType<typeof aggregateHealth>, result: FullResult): void {
+    const file = this.options.ceoUnmappedFile;
+    if (this.options.reportType !== "ceo" || file === undefined) return;
+    try {
+      const report = buildCeoUnmappedReport(summary, this.options, this.runContext(result), this.ceoMappings, this.options.webhookUrl);
+      const path = resolve(file);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+      const count = report.uncategorized.length;
+      if (!this.options.quiet && count > 0) {
+        console.log(`CEO report: ${count} uncategorized error group${count === 1 ? "" : "s"} written to ${file}`);
+      }
+    } catch (error) {
+      const code = error instanceof Error ? (error as NodeJS.ErrnoException).code : undefined;
+      const reason = typeof code === "string" && /^E[A-Z0-9]+$/.test(code) ? ` (${code})` : "";
+      console.error(`Health reporter could not write the CEO uncategorized errors file${reason}.`);
+    }
   }
 
   private async report(result: FullResult): Promise<void> {
     if (!this.shouldCollectReport(result)) return;
     const suite = this.suite ?? { allTests: () => [] } as unknown as Suite;
     const summary = aggregateHealth(suite, this.taxonomy, this.options.annotationPrefix, this.errorPatterns);
+    this.writeUnmappedFile(summary, result);
     if (!this.shouldSendSummary(summary, result)) return;
     const body = this.buildMessage(summary, result);
     if (!this.options.quiet) console.log(`Test Run Health: ${summary.outcomes.unexpected} failed; ${summary.assessments.undetermined} undetermined.`);
