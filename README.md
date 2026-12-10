@@ -6,6 +6,8 @@
 
 This reporter for Playwright allows you to send the test results to a Microsoft Teams channel and mention users on failure.
 
+This package is a fork of [estruyf/playwright-msteams-reporter](https://github.com/estruyf/playwright-msteams-reporter) by Elio Struyf. It was forked to add [supplementary health reports](#optional-test-run-health-report) that give details on test failures, posted alongside the original results card.
+
 Here you can see an example card for successful test results:
 
 ![Microsoft Teams card for successful test results](./assets/success.png)
