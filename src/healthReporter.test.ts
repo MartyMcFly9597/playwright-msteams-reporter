@@ -87,7 +87,7 @@ describe("optional health reporter", () => {
       expect(report.uncategorized).toEqual([{
         count: 1, error: "Error: Failed to open settings", examples: ["ACME > failing"],
         rule: {
-          id: "failed-to-open-settings", match: ["failed to open settings"], label: "Failed to open settings",
+          id: "failed-to-open-settings", match: [], errorGroupKeys: ["error:failed to open settings"], label: "Failed to open settings",
           rootCause: "Not yet categorized", action: "Review the detailed test report.",
         },
       }]);
@@ -99,6 +99,77 @@ describe("optional health reporter", () => {
       await clean.onEnd(result);
       expect(JSON.parse(readFileSync(file, "utf8")).uncategorized).toEqual([]);
       expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("uses one CEO classification for the card and uncategorized sidecar", async () => {
+    await withTempDir(async directory => {
+      let sanitizedDiagnostics = 0;
+      const file = join(directory, "ceo-unmapped.json");
+      const reporter = new HealthReporter({
+        webhookUrl, reportType: "ceo", ceoUnmappedFile: file, quiet: true,
+        sanitizeText: value => value === "Error: unstable"
+          ? `Failure ${++sanitizedDiagnostics}` : value,
+      });
+      reporter.onBegin({} as FullConfig, failingSuite("Error: unstable"));
+
+      await reporter.onEnd({ ...result, status: "failed" });
+
+      const sidecar = JSON.parse(readFileSync(file, "utf8"));
+      const card = JSON.parse(jest.mocked(global.fetch).mock.calls[0][1]?.body as string);
+      const texts: string[] = [];
+      JSON.stringify(card, (key, value) => {
+        if (key === "text" && typeof value === "string") texts.push(value);
+        return value;
+      });
+      expect(sidecar.uncategorized[0].rule.errorGroupKeys).toEqual(["error:failure #"]);
+      expect(texts).toContain("Failure 1 \\(1\\)");
+      expect(sanitizedDiagnostics).toBe(1);
+    });
+  });
+
+  it("does not overwrite mappings when the sidecar path resolves to the same file", async () => {
+    await withTempDir(async directory => {
+      const mappingsFile = join(directory, "rules.json");
+      const sidecarFile = join(directory, "nested", "..", "rules.json");
+      const original = JSON.stringify({ rules: [{
+        id: "synthetic-rule", match: ["synthetic"], label: "Synthetic", rootCause: "Synthetic cause.", action: "Review.",
+      }] });
+      writeFileSync(mappingsFile, original);
+      const reporter = new HealthReporter({
+        webhookUrl, reportType: "ceo", ceoMappingsFile: mappingsFile, ceoUnmappedFile: sidecarFile, quiet: true,
+      });
+      reporter.onBegin({} as FullConfig, failingSuite("Error: Unmapped failure"));
+
+      await reporter.onEnd({ ...result, status: "failed" });
+
+      expect(readFileSync(mappingsFile, "utf8")).toBe(original);
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining("path resolves to ceoMappingsFile"));
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("classifies an empty onError as missing for CEO output and keeps the developer fallback", async () => {
+    await withTempDir(async directory => {
+      const file = join(directory, "ceo-unmapped.json");
+      const reporter = new HealthReporter({ webhookUrl, reportType: "ceo", ceoUnmappedFile: file, quiet: true });
+      reporter.onBegin({} as FullConfig, { allTests: () => [] } as unknown as Suite);
+      reporter.onError({});
+
+      await reporter.onEnd({ ...result, status: "failed" });
+
+      const card = String(jest.mocked(global.fetch).mock.calls[0][1]?.body);
+      expect(card).toContain("Failed without an error message");
+      expect(card).not.toContain("Runner error");
+      expect(JSON.parse(readFileSync(file, "utf8")).uncategorized).toEqual([]);
+
+      jest.mocked(global.fetch).mockClear();
+      const developer = new HealthReporter({ webhookUrl, quiet: true });
+      developer.onBegin({} as FullConfig, { allTests: () => [] } as unknown as Suite);
+      developer.onError({});
+      await developer.onEnd({ ...result, status: "failed" });
+
+      expect(String(jest.mocked(global.fetch).mock.calls[0][1]?.body)).toContain("Runner error: Runner error");
     });
   });
 

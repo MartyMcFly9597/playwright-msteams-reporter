@@ -9,8 +9,11 @@ All notable changes to this project will be documented in this file.
 - CEO report: show one table row per error group with **Error group**, **Root cause**, and **Follow-up action** columns, sorted by count. The first 7 rows are visible (`ceoVisibleRows`, `1` to `100`), and a **Show all** button reveals the rest; there is no longer a fixed group limit. If the card would exceed `maxPayloadBytes`, the smallest groups merge into an **Other errors** row. The CEO card now uses Adaptive Card 1.6, like the main results card.
 - CEO report: name uncategorized errors in plain language (for example, `Page element did not appear in time` for a `locator.waitFor` timeout) instead of showing raw error text, and mark them `Not yet categorized`.
 - Add `ceoUnmappedFile`. Each CEO run rewrites this JSON file with the uncategorized error groups and a ready-to-paste mapping rule for each, so they can be categorized in your `ceoMappingsFile`.
-- Order suggested mapping rules so specific matches precede overlapping general matches. Failures without an error message get a fixed row and are omitted from the uncategorized file.
-- Mapping rules use `rootCause` instead of `impact`. Existing files keep working because `impact` is still accepted as an alias. The exported `CeoIssueMapping` type has `rootCause` instead of `impact`. `{count}` is now also replaced in `action`.
+- Generate exact `errorGroupKeys` selectors so copied rules preserve distinct groups, including overlapping errors and groups with many variants. Existing literal `match` rules keep substring matching and first-match precedence; multiple exact keys can be combined intentionally.
+- Bound mapping files to 1 MiB and 10,000 literal match terms instead of limiting the rule count. Exact selectors do not consume the literal-match budget.
+- Keep missing or prefix-only diagnostics in their own fixed row, distinct from real messages such as `Error: Missing`; omit message-less groups from the starter-rule file and preserve the developer card's runner-error fallback.
+- Reuse one sanitized classification for the CEO card and sidecar, skip a sidecar write if it resolves to the mappings file, recognize soft/poll assertion steps and call-prefixed test timeouts, and describe the toggle's rendered rows accurately.
+- Mapping rules use `rootCause` instead of `impact`. Existing files keep working because `impact` is still accepted as an alias, and the exported `CeoIssueMapping` type accepts either input form. `{count}` is also replaced in `action`.
 - `maxTests` now applies only to the developer card.
 - README: credit the upstream project and explain why this fork exists.
 

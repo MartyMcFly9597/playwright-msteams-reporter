@@ -28,6 +28,7 @@ export interface HealthRunContext {
   status: "passed" | "failed" | "timedout" | "interrupted";
   duration: number;
   errors: string[];
+  errorsHaveMessages?: boolean[];
   errorsOmitted?: number;
   errorsSanitized?: boolean;
 }

@@ -8,8 +8,10 @@ import { compileErrorPatterns, defaultErrorPatterns, readErrorPatternsFile } fro
 import type { ErrorPattern } from "./health/errorPatterns";
 import { buildHealthMessage, sanitizeHealthText } from "./health/render";
 import type { HealthRunContext } from "./health/render";
-import { buildCeoHealthMessage, buildCeoUnmappedReport, loadCeoMappings } from "./health/ceoReport";
-import type { CeoDisplayOptions, CeoIssueMapping } from "./health/ceoReport";
+import {
+  buildCeoHealthMessage, buildCeoUnmappedReport, collectCeoReportGroups, loadCeoMappings, resolveCeoMappingsPath,
+} from "./health/ceoReport";
+import type { CeoDisplayOptions, CeoIssueMapping, CeoReportGroup } from "./health/ceoReport";
 import { resolveWebhookUrl } from "./utils/resolveWebhookUrl";
 import { resolveWebhookTimeout } from "./utils/resolveWebhookTimeout";
 import { sendWebhookMessage } from "./utils/sendWebhookMessage";
@@ -91,6 +93,14 @@ function validateOptions(options: HealthReporterOptions): void {
   validateResultsLink(options);
 }
 
+function pathsResolveToSameFile(left: string, right: string): boolean {
+  const resolvedLeft = resolve(left);
+  const resolvedRight = resolve(right);
+  return process.platform === "win32"
+    ? resolvedLeft.toLowerCase() === resolvedRight.toLowerCase()
+    : resolvedLeft === resolvedRight;
+}
+
 /** Sends a separate bounded health summary after a Playwright test run. */
 export default class HealthReporter implements Reporter {
   private suite?: Suite;
@@ -99,6 +109,7 @@ export default class HealthReporter implements Reporter {
   private readonly errorPatterns: ReturnType<typeof compileErrorPatterns>;
   private readonly ceoMappings: CeoIssueMapping[];
   private readonly runnerErrors: string[] = [];
+  private readonly runnerErrorsHaveMessages: boolean[] = [];
   private runnerErrorsOmitted = 0;
 
   /** Create a health reporter. Delivery and notification gates follow the supplied options. */
@@ -121,7 +132,9 @@ export default class HealthReporter implements Reporter {
 
   onError(error: TestError): void {
     if (this.runnerErrors.length < 20) {
-      this.runnerErrors.push(sanitizeHealthText(error.message ?? error.value ?? "Runner error", 300, this.options.webhookUrl, this.options.sanitizeText));
+      const message = error.message ?? error.value;
+      this.runnerErrors.push(sanitizeHealthText(message ?? "Runner error", 300, this.options.webhookUrl, this.options.sanitizeText));
+      this.runnerErrorsHaveMessages.push(typeof message === "string" && Boolean(message.trim()));
     } else {
       this.runnerErrorsOmitted += 1;
     }
@@ -160,23 +173,35 @@ export default class HealthReporter implements Reporter {
   private runContext(result: FullResult): HealthRunContext {
     return {
       status: result.status, duration: result.duration, errors: this.runnerErrors,
+      errorsHaveMessages: this.runnerErrorsHaveMessages,
       errorsOmitted: this.runnerErrorsOmitted, errorsSanitized: true,
     };
   }
 
-  private buildMessage(summary: ReturnType<typeof aggregateHealth>, result: FullResult): string {
-    const context = this.runContext(result);
+  private buildMessage(
+    summary: ReturnType<typeof aggregateHealth>,
+    context: HealthRunContext,
+    groups?: CeoReportGroup[]
+  ): string {
     return this.options.reportType === "ceo"
-      ? buildCeoHealthMessage(summary, this.options, context, this.ceoMappings, this.options.webhookUrl)
+      ? buildCeoHealthMessage(summary, this.options, context, this.ceoMappings, this.options.webhookUrl, groups)
       : buildHealthMessage(summary, this.options, context, this.options.webhookUrl);
   }
 
   // Written on every CEO run, including clean ones, so entries from earlier runs do not linger.
-  private writeUnmappedFile(summary: ReturnType<typeof aggregateHealth>, result: FullResult): void {
+  private writeUnmappedFile(
+    summary: ReturnType<typeof aggregateHealth>,
+    context: HealthRunContext,
+    groups?: CeoReportGroup[]
+  ): void {
     const file = this.options.ceoUnmappedFile;
     if (this.options.reportType !== "ceo" || file === undefined) return;
     try {
-      const report = buildCeoUnmappedReport(summary, this.options, this.runContext(result), this.ceoMappings, this.options.webhookUrl);
+      if (pathsResolveToSameFile(resolveCeoMappingsPath(this.options.ceoMappingsFile), file)) {
+        console.error("Health reporter could not write the CEO uncategorized errors file because its path resolves to ceoMappingsFile.");
+        return;
+      }
+      const report = buildCeoUnmappedReport(summary, this.options, context, this.ceoMappings, this.options.webhookUrl, groups);
       const path = resolve(file);
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, `${JSON.stringify(report, null, 2)}\n`, "utf8");
@@ -195,9 +220,13 @@ export default class HealthReporter implements Reporter {
     if (!this.shouldCollectReport(result)) return;
     const suite = this.suite ?? { allTests: () => [] } as unknown as Suite;
     const summary = aggregateHealth(suite, this.taxonomy, this.options.annotationPrefix, this.errorPatterns);
-    this.writeUnmappedFile(summary, result);
+    const context = this.runContext(result);
+    const groups = this.options.reportType === "ceo"
+      ? collectCeoReportGroups(summary, this.options, context, this.ceoMappings, this.options.webhookUrl)
+      : undefined;
+    this.writeUnmappedFile(summary, context, groups);
     if (!this.shouldSendSummary(summary, result)) return;
-    const body = this.buildMessage(summary, result);
+    const body = this.buildMessage(summary, context, groups);
     if (!this.options.quiet) console.log(`Test Run Health: ${summary.outcomes.unexpected} failed; ${summary.assessments.undetermined} undetermined.`);
     if (this.options.debug) console.log(body);
     if (!this.options.webhookUrl) {

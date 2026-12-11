@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Suite } from "@playwright/test/reporter";
 import { aggregateHealth, compileCategories } from "./aggregate";
-import { buildCeoHealthMessage, buildCeoUnmappedReport, loadCeoMappings } from "./ceoReport";
+import { buildCeoHealthMessage, buildCeoUnmappedReport, collectCeoReportGroups, loadCeoMappings } from "./ceoReport";
 import type { HealthRunContext } from "./render";
 
 interface TestOptions { outcome?: string; expectedStatus?: string; status?: string; annotations?: string[] }
@@ -38,6 +38,15 @@ const run = (overrides: Partial<HealthRunContext> = {}): HealthRunContext => ({
 });
 // Letters keep generated messages distinct; digits would be normalized into one group.
 const name = (index: number) => String.fromCharCode(97 + Math.floor(index / 26), 97 + (index % 26));
+const alphaName = (index: number) => {
+  let value = index;
+  let result = "";
+  do {
+    result = String.fromCharCode(97 + value % 26) + result;
+    value = Math.floor(value / 26) - 1;
+  } while (value >= 0);
+  return result;
+};
 const distinct = (count: number, prefix = "Distinct failure") =>
   Array.from({ length: count }, (_, index) => failure(`t-${name(index)}`, `${prefix} ${name(index)}`));
 
@@ -57,6 +66,17 @@ function withMappingsFile(document: unknown, check: (path: string) => void): voi
   try {
     const path = join(directory, "mappings.json");
     writeFileSync(path, JSON.stringify(document));
+    check(path);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+function withMappingsContent(content: string, check: (path: string) => void): void {
+  const directory = mkdtempSync(join(tmpdir(), "ceo-health-mappings-"));
+  try {
+    const path = join(directory, "mappings.json");
+    writeFileSync(path, content);
     check(path);
   } finally {
     rmSync(directory, { recursive: true, force: true });
@@ -95,6 +115,68 @@ describe("CEO health report", () => {
   ])("rejects rule $id without a valid root cause", rule => {
     withMappingsFile({ rules: [rule] }, path => {
       expect(() => loadCeoMappings(path)).toThrow("Invalid CEO mapping configuration");
+    });
+  });
+
+  it("accepts more than 200 mapping rules below the aggregate work limit", () => {
+    const rules = Array.from({ length: 201 }, (_, index) => ({
+      id: `mapping-${index}`, match: [`token-${index}`], label: `Label ${index}`,
+      rootCause: "Cause.", action: "Review.",
+    }));
+
+    withMappingsFile({ rules }, path => {
+      expect(loadCeoMappings(path).filter(rule => rule.id.startsWith("mapping-"))).toHaveLength(201);
+    });
+  });
+
+  it("rejects mapping files larger than 1 MiB", () => {
+    const content = `${JSON.stringify({ rules: [] })}${" ".repeat(1024 * 1024)}`;
+
+    withMappingsContent(content, path => {
+      expect(() => loadCeoMappings(path)).toThrow("CEO mapping configuration exceeds 1 MiB");
+    });
+  });
+
+  it("rejects more than 10,000 literal match terms", () => {
+    const rules = Array.from({ length: 201 }, (_, index) => ({
+      id: `mapping-${index}`, match: Array.from({ length: 50 }, () => "literal"),
+      label: `Label ${index}`, rootCause: "Cause.", action: "Review.",
+    }));
+
+    withMappingsFile({ rules }, path => {
+      expect(() => loadCeoMappings(path)).toThrow("CEO mapping configuration exceeds 10,000 literal match terms");
+    });
+  });
+
+  it("does not charge exact group selectors against the literal match-term limit", () => {
+    const rules = Array.from({ length: 201 }, (_, index) => ({
+      id: `mapping-${index}`, match: [], errorGroupKeys: [`error:group-${index}`],
+      label: `Label ${index}`, rootCause: "Cause.", action: "Review.",
+    }));
+
+    withMappingsFile({ rules }, path => {
+      expect(loadCeoMappings(path).filter(rule => rule.id.startsWith("mapping-"))).toHaveLength(201);
+    });
+  });
+
+  it("loads every generated starter rule for a report with over 200 groups", () => {
+    const summary = summaryOf(...distinct(201));
+    const report = buildCeoUnmappedReport(summary, {}, run(), []);
+
+    expect(report.uncategorized).toHaveLength(201);
+    withMappingsFile({ rules: report.uncategorized.map(entry => entry.rule) }, path => {
+      expect(loadCeoMappings(path).filter(rule => rule.errorGroupKeys?.length).length).toBe(201);
+    });
+  });
+
+  it("loads generated rules for network error tokens longer than the literal-match limit", () => {
+    const summary = summaryOf(failure("network", `net::ERR_${"A".repeat(220)}`));
+    const report = buildCeoUnmappedReport(summary, {}, run(), []);
+
+    expect(report.uncategorized).toHaveLength(1);
+    expect(report.uncategorized[0].rule.match).toEqual([]);
+    withMappingsFile({ rules: report.uncategorized.map(entry => entry.rule) }, path => {
+      expect(() => loadCeoMappings(path)).not.toThrow();
     });
   });
 
@@ -155,6 +237,9 @@ describe("CEO health report", () => {
     ["Error: page.goto: net::ERR_NAME_NOT_RESOLVED at https://app.acme.example/", "Page could not be reached (net::ERR_NAME_NOT_RESOLVED)"],
     ["Error: locator.click: Target page, context or browser has been closed", "Browser closed unexpectedly"],
     ["Error: locator.click: Error: strict mode violation: getByRole('button') resolved to 2 elements", "More than one page element matched"],
+    ["Error: Checkout flow: expect.soft(locator).toBeVisible() failed", "Checkout flow"],
+    ["Error: Polling value: expect.poll(() => response.status()).toBe(200) failed", "Polling value"],
+    ["locator.click: Test timeout of 30000ms exceeded.", "Test timed out"],
     ["\u274C \uD83D\uDD25 Checkout total did not update.", "Checkout total did not update"],
     ["", "Failed without an error message"],
   ])("names uncategorized error %j as %j", (message, expected) => {
@@ -164,6 +249,24 @@ describe("CEO health report", () => {
       ? "Unknown; no error message was reported."
       : "Not yet categorized";
     expect(groupRows(body)).toEqual([[`${expected} (1)`, rootCause, "Review the detailed test report."]]);
+  });
+
+  it.each(["Error:", "Error:   ", "TimeoutError: \t"])("treats a prefix-only diagnostic %j as missing", message => {
+    const summary = summaryOf(failure("title", message));
+    const body = buildCeoHealthMessage(summary, {}, run(), []);
+    const report = buildCeoUnmappedReport(summary, {}, run(), []);
+
+    expect(groupRows(body)).toEqual([
+      ["Failed without an error message (1)", "Unknown; no error message was reported.", "Review the detailed test report."],
+    ]);
+    expect(report.uncategorized).toEqual([]);
+  });
+
+  it("keeps an actual Missing diagnostic separate from a missing message", () => {
+    const summary = summaryOf(failure("empty", "Error:"), failure("real", "Error: Missing"));
+    const body = buildCeoHealthMessage(summary, {}, run(), []);
+
+    expect(groupRows(body).map(row => row[0])).toEqual(["Failed without an error message (1)", "Missing (1)"]);
   });
 
   it("keeps numbers in error messages from splitting groups", () => {
@@ -186,7 +289,7 @@ describe("CEO health report", () => {
     expect(hidden.rows).toHaveLength(2);
     expect(byId("ceo-more-rows")).toMatchObject({ type: "Container", isVisible: false, items: [hidden] });
     expect(byId("ceo-show-more")).toEqual({ type: "ActionSet", id: "ceo-show-more", actions: [
-      { type: "Action.ToggleVisibility", title: "Show all 9 error groups", targetElements },
+      { type: "Action.ToggleVisibility", title: "Show all 9 rows", targetElements },
     ] });
     expect(byId("ceo-show-less")).toEqual({ type: "ActionSet", id: "ceo-show-less", isVisible: false, actions: [
       { type: "Action.ToggleVisibility", title: "Show fewer", targetElements },
@@ -214,6 +317,18 @@ describe("CEO health report", () => {
     expect(rows.at(-1)).toEqual([expect.stringMatching(/^Other errors \(\d+\)$/), expect.stringMatching(/^\d+ more error groups\.$/), "Review the detailed test report."]);
     expect(rows.reduce((sum, row) => sum + countOf(row[0]), 0)).toBe(40);
     expect(contentOf(body).actions).toHaveLength(1);
+  });
+
+  it("describes rendered rows in the toggle when overflow groups are aggregated", () => {
+    const body = buildCeoHealthMessage(summaryOf(...distinct(40, "A long synthetic failure message that needs room in the card")), {
+      maxPayloadBytes: 4096, ceoVisibleRows: 1,
+    }, run(), []);
+    const rows = groupRows(body);
+    const toggle = contentOf(body).body.find(element => element.id === "ceo-show-more");
+    const title = (toggle?.actions?.[0] as { title: string }).title;
+
+    expect(rows.at(-1)?.[0]).toMatch(/^Other errors \(\d+\)$/);
+    expect(title).toBe(`Show all ${rows.length} rows`);
   });
 
   it("keeps large configured texts within the payload budget", () => {
@@ -304,6 +419,64 @@ describe("CEO health report", () => {
     expect(report.uncategorized[0].count).toBe(3);
   });
 
+  it("keeps overlapping starter rules on their original error groups after reload", () => {
+    const summary = summaryOf(
+      failure("beta failure", "Error: alpha failure"),
+      failure("alpha failure", "Error: beta failure"),
+    );
+    const report = buildCeoUnmappedReport(summary, {}, run(), []);
+
+    expect(report.uncategorized).toHaveLength(2);
+    withMappingsFile({ rules: report.uncategorized.map(entry => entry.rule) }, path => {
+      const body = buildCeoHealthMessage(summary, {}, run(), loadCeoMappings(path));
+
+      expect(groupRows(body).map(row => row[0])).toEqual(["alpha failure (1)", "beta failure (1)"]);
+    });
+  });
+
+  it("keeps a large cyclic overlap set separate beyond one million comparisons", () => {
+    const count = 1001;
+    const summary = summaryOf(...Array.from({ length: count }, (_, index) =>
+      failure(`failure ${alphaName((index + 1) % count)}`, `Error: failure ${alphaName(index)}`)));
+    const report = buildCeoUnmappedReport(summary, {}, run(), []);
+
+    expect(report.uncategorized).toHaveLength(count);
+    withMappingsFile({ rules: report.uncategorized.map(entry => entry.rule) }, path => {
+      const groups = collectCeoReportGroups(summary, {}, run(), loadCeoMappings(path));
+
+      expect(groups).toHaveLength(count);
+      expect(groups.every(group => group.key.startsWith("rule:") && group.count === 1)).toBe(true);
+    });
+  });
+
+  it("covers every variant in a normalized group after reloading its starter rule", () => {
+    const prefix = "A".repeat(110);
+    const summary = summaryOf(...Array.from({ length: 51 }, (_, index) =>
+      failure("same test", `Error: ${prefix} ${name(index)} specific suffix ${"B".repeat(20)}`)));
+    const report = buildCeoUnmappedReport(summary, {}, run(), []);
+
+    expect(report.uncategorized).toHaveLength(1);
+    withMappingsFile({ rules: report.uncategorized.map(entry => entry.rule) }, path => {
+      const body = buildCeoHealthMessage(summary, {}, run(), loadCeoMappings(path));
+      const rows = groupRows(body);
+
+      expect(rows).toHaveLength(1);
+      expect(countOf(rows[0][0])).toBe(51);
+    });
+  });
+
+  it("allows an exact-selector rule to intentionally combine selected groups", () => {
+    const summary = summaryOf(failure("alpha", "Error: alpha failure"), failure("beta", "Error: beta failure"));
+    withMappingsFile({ rules: [{
+      id: "combined", errorGroupKeys: ["error:alpha failure", "error:beta failure"],
+      label: "Combined failures", rootCause: "Shared cause.", action: "Review together.",
+    }] }, path => {
+      const body = buildCeoHealthMessage(summary, {}, run(), loadCeoMappings(path));
+
+      expect(groupRows(body)).toEqual([["Combined failures (2)", "Shared cause.", "Review together."]]);
+    });
+  });
+
   it("sanitizes configured texts and escapes Markdown in every cell", () => {
     const summary = summaryOf(failure("mapped", "match-rule"), failure("unmapped", "[Open report](https://example.test)"));
     const body = buildCeoHealthMessage(summary, {
@@ -318,6 +491,20 @@ describe("CEO health report", () => {
     expect(cells.some(cell => cell.startsWith("\\[Open report\\]\\(https://example.test"))).toBe(true);
     expect(cells.join("\n")).not.toContain("[Open report](");
     expect(body.toLowerCase()).not.toContain("private");
+  });
+
+  it("does not sanitize a generated exact-selector label again after reload", () => {
+    const sanitizer = (value: string) => value === "Error: generated label" ? "Generated label"
+      : value === "Generated label" ? "Generated label!" : value;
+    const summary = summaryOf(failure("case", "Error: generated label"));
+    const starter = buildCeoUnmappedReport(summary, { sanitizeText: sanitizer }, run(), []).uncategorized[0].rule;
+
+    expect(starter.label).toBe("Generated label");
+    withMappingsFile({ rules: [starter] }, path => {
+      const body = buildCeoHealthMessage(summary, { sanitizeText: sanitizer }, run(), loadCeoMappings(path));
+
+      expect(groupRows(body)[0][0]).toBe("Generated label (1)");
+    });
   });
 
   it("keeps the count suffix when a rule label reaches its maximum length", () => {
@@ -388,16 +575,12 @@ describe("CEO health report", () => {
       error: "Error: Failed to open settings: locator.click: Timeout 30000ms exceeded.",
       examples: ["Smoke > a", "Smoke > b"],
       rule: {
-        id: "failed-to-open-settings", match: ["failed to open settings"], label: "Failed to open settings",
+        id: "failed-to-open-settings", match: [], errorGroupKeys: ["error:failed to open settings"], label: "Failed to open settings",
         rootCause: "Not yet categorized", action: "Review the detailed test report.",
       },
     });
     const ruleLabels = report.uncategorized.map(entry => entry.rule.label);
     expect(ruleLabels).not.toContain("Failed without an error message");
-    expect(ruleLabels.indexOf("Failed to open settings"))
-      .toBeLessThan(ruleLabels.indexOf("Could not interact with a page element in time"));
-    expect(ruleLabels.indexOf("Settings page did not open"))
-      .toBeLessThan(ruleLabels.indexOf("Expected page element was not visible"));
     expect(report.uncategorized.find(entry => entry.rule.label === "Global setup failed: seed script exited"))
       .toMatchObject({ examples: ["(test run error)"], rule: { action: "Review the test run log." } });
 

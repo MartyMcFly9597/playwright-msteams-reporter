@@ -184,19 +184,23 @@ name derived from the first line of the error, such as `Page element did not
 appear in time` for a `locator.waitFor` timeout, and are marked `Not yet
 categorized`. Unexpected passes get a separate row.
 
-The first `ceoVisibleRows` rows (default 7) are shown, and a **Show all N error
-groups** button reveals the rest. If the card would exceed `maxPayloadBytes`,
-the smallest groups merge into an **Other errors** row; the outcome totals still
-include every failure. `maxTests` applies only to the developer card.
+The first `ceoVisibleRows` rows (default 7) are shown, and a **Show all N rows**
+button reveals the rest. If the card would exceed `maxPayloadBytes`, the
+smallest groups merge into an **Other errors** row; the toggle counts rendered
+rows, and the outcome totals still include every failure. `maxTests` applies
+only to the developer card.
 
 The package's starter rules are in [`ceo-report-mappings.json`](./ceo-report-mappings.json).
 An app can pass its own JSON file with `ceoMappingsFile`; its path is resolved
 from the Playwright process working directory. App rules with an existing `id`
 update only the supplied fields of that built-in rule, new IDs add rules, and `{ "id": "...", "enabled": false }`
-disables a built-in rule. Rules match case-insensitive literal substrings in
-the sanitized test title, error, and signal kinds. The first matching rule is
-used for each failed test. Use `{count}` in `rootCause` or `action` to insert
-the number of matched tests.
+disables a built-in rule. Substring rules match case-insensitive literal text
+in the sanitized test title, error, signal kinds, or categories. The first
+matching rule is used for each failed test. Generated starter rules instead
+use exact `errorGroupKeys` selectors, which match only their normalized error
+group and avoid substring overlap. When `errorGroupKeys` is present, `match`
+is ignored. Use `{count}` in `rootCause` or `action` to insert the number of
+matched tests.
 
 For example, both styles can be posted independently after the standard result
 card, or register only the CEO entry (or neither health entry):
@@ -243,19 +247,23 @@ rule by `id`, and disables a built-in rule:
 | Field | New rule | Notes |
 | --- | --- | --- |
 | `id` | Required | Up to 80 letters, digits, `.`, `_`, or `-`, starting with a letter or digit. An existing built-in `id` updates only the supplied fields. |
-| `match` | Required | 1–50 case-insensitive literal substrings (up to 200 characters each) searched in the sanitized test title, error text, and signal kinds. |
+| `match` | Required for a new substring rule | Up to 50 case-insensitive literal substrings (up to 200 characters each). An empty array is allowed only with `errorGroupKeys`; may be omitted for exact-selector rules and built-in overrides when unchanged. |
+| `errorGroupKeys` | Optional | 1–50 exact normalized group keys (up to 200 characters each). A match does not use substring matching; list multiple keys to intentionally combine groups. |
 | `label` | Required | Error-group name shown in the first column (up to 160 characters). |
 | `rootCause` | Required | Why the matched tests failed (up to 500 characters); `{count}` is replaced by the number of matched tests. `impact`, the field name before 0.7.0, is still accepted as an alias. |
 | `action` | Required | One concrete follow-up action (up to 500 characters); `{count}` is replaced as in `rootCause`. |
 | `enabled` | Optional | `false` disables the built-in rule with that `id`. |
 
-To write a rule, copy a stable phrase from a real failure message or signal
-kind into `match`, avoiding volatile values such as IDs, timestamps, or amounts.
-State the confirmed cause in `rootCause` and give one next step in `action`.
-Built-in rules are checked first (an override keeps its rule's position), then
-new rules in file order; the first match owns a failed test. A file can contain
-up to 200 rules. A disable entry for an unknown `id`, or a new rule missing a
-required field, fails reporter startup.
+To write a substring rule, copy a stable phrase from a failure message or
+signal kind into `match`, avoiding volatile values such as IDs or timestamps.
+Exact `errorGroupKeys` are preferred for generated starters. State the
+confirmed cause in `rootCause` and give one next step in `action`. Built-in
+rules are checked first (an override keeps its rule's position), then new
+rules in file order; the first matching rule owns a failed test. Mapping files
+are limited to 1 MiB and 10,000 literal substring terms; there is no fixed
+rule-count limit. Exact selectors do not use the literal-term budget. A disable
+entry for an unknown `id`, or a new rule missing a required field, fails
+reporter startup.
 
 ##### Categorizing new errors
 
@@ -272,7 +280,8 @@ no rule to a JSON file, each with a ready-to-paste starter rule:
       "examples": ["Settings > opens the settings page", "Settings > saves changes"],
       "rule": {
         "id": "failed-to-open-settings",
-        "match": ["failed to open settings"],
+        "match": [],
+        "errorGroupKeys": ["error:failed to open settings"],
         "label": "Failed to open settings",
         "rootCause": "Not yet categorized",
         "action": "Review the detailed test report."
@@ -285,16 +294,21 @@ no rule to a JSON file, each with a ready-to-paste starter rule:
 To categorize a group, copy its `rule` into the `rules` array of your
 `ceoMappingsFile` and replace `rootCause` and `action` with the confirmed root
 cause and follow-up action; you can also rename `label`. To show related groups
-as one row, merge their `match` strings into a single rule. On the next run,
-those failures use your wording and leave the file. The file is rewritten on
-every CEO run, including clean runs, so it lists only the latest run's
-uncategorized errors. Missing directories are created; if the file cannot be
-written, the reporter logs an error and still sends the card.
+as one row, list their `errorGroupKeys` in a single rule and leave `match` as
+an empty array. On the next run, those failures use your wording and leave the
+file. The card and sidecar use the same classification for a run. The file is
+rewritten on every CEO run, including clean runs, so it lists only the latest
+run's uncategorized errors. Missing directories are created; if the mappings
+and sidecar paths resolve to the same file, the sidecar write is skipped and
+the card is still sent. Other write failures are logged and do not block the
+card. Missing-message failures have a separate row and are not listed in this
+file; a real diagnostic such as `Error: Missing` remains its own group.
 
-Append the copied rules to the end of the `rules` array in the order listed:
-the first matching rule wins, and the report places more specific matches
-before broader terms when they overlap. Failures without an error message get
-their own row and are not included in this file.
+Append copied rules after existing rules to preserve first-match precedence
+for substring rules. Exact selectors match only their listed group keys and
+do not depend on rule ordering relative to other generated selectors.
+Failures without a meaningful error message get their own row and are not
+included in this file.
 
 Keep mappings factual and action-oriented. Unmapped error text is sanitized
 before it is displayed, and the report does not send test details to an AI

@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { TestCase } from "@playwright/test/reporter";
 import { redactWebhookUrl } from "../utils/redactWebhookUrl";
@@ -6,12 +6,23 @@ import type { HealthFailure, HealthSummary } from "./aggregate";
 import { escapeMarkdown, sanitizeHealthText } from "./render";
 import type { HealthDisplayOptions, HealthRunContext } from "./render";
 
-export interface CeoIssueMapping {
+interface CeoIssueMappingFields {
   id: string;
-  match: string[];
+  errorGroupKeys?: string[];
   label: string;
-  rootCause: string;
   action: string;
+}
+
+export type CeoIssueMapping = CeoIssueMappingFields & (
+  | { match: string[]; rootCause: string; impact?: string }
+  | { match: string[]; rootCause?: string; impact: string }
+  | { match?: string[]; errorGroupKeys: string[]; rootCause: string; impact?: string }
+  | { match?: string[]; errorGroupKeys: string[]; rootCause?: string; impact: string }
+);
+
+export interface NormalizedCeoIssueMapping extends CeoIssueMappingFields {
+  match: string[];
+  rootCause: string;
 }
 
 export interface CeoDisplayOptions extends HealthDisplayOptions {
@@ -21,20 +32,23 @@ export interface CeoDisplayOptions extends HealthDisplayOptions {
 
 export interface CeoUnmappedReport {
   instructions: string;
-  uncategorized: { count: number; error: string; examples: string[]; rule: CeoIssueMapping }[];
+  uncategorized: { count: number; error: string; examples: string[]; rule: NormalizedCeoIssueMapping }[];
 }
 
-interface CeoIssueMappingOverride extends Partial<CeoIssueMapping> {
+interface CeoIssueMappingOverride extends Partial<NormalizedCeoIssueMapping> {
   id: string;
   enabled?: boolean;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+const maxMappingFileBytes = 1024 * 1024;
+const maxLiteralMatchTerms = 10_000;
 const optionalText = (value: unknown, limit: number): value is string | undefined =>
   value === undefined || (typeof value === "string" && value.trim() !== "" && value.length <= limit);
 const isComplete = (rule: CeoIssueMappingOverride): boolean =>
-  rule.match !== undefined && rule.label !== undefined && rule.rootCause !== undefined && rule.action !== undefined;
+  (rule.match !== undefined || rule.errorGroupKeys !== undefined) &&
+  rule.label !== undefined && rule.rootCause !== undefined && rule.action !== undefined;
 
 function validateRule(rule: unknown): CeoIssueMappingOverride {
   if (!isRecord(rule) || typeof rule.id !== "string" || !/^[a-z0-9][a-z0-9._-]{0,79}$/i.test(rule.id) ||
@@ -42,9 +56,13 @@ function validateRule(rule: unknown): CeoIssueMappingOverride {
     throw new Error("Invalid CEO mapping configuration");
   }
   if (rule.enabled === false) return { id: rule.id, enabled: false };
-  const { match, label, rootCause, impact, action } = rule;
-  if ((match !== undefined && (!Array.isArray(match) || match.length === 0 || match.length > 50 ||
+  const { match, errorGroupKeys, label, rootCause, impact, action } = rule;
+  if ((match !== undefined && (!Array.isArray(match) || match.length > 50 ||
       match.some(value => typeof value !== "string" || !value.trim() || value.length > 200))) ||
+      (errorGroupKeys !== undefined && (!Array.isArray(errorGroupKeys) || errorGroupKeys.length === 0 ||
+      errorGroupKeys.length > 50 || errorGroupKeys.some(value =>
+        typeof value !== "string" || !value.trim() || value.length > 200))) ||
+      (match !== undefined && match.length === 0 && errorGroupKeys === undefined) ||
       !optionalText(label, 160) || !optionalText(rootCause, 500) || !optionalText(impact, 500) || !optionalText(action, 500)) {
     throw new Error("Invalid CEO mapping configuration");
   }
@@ -53,21 +71,26 @@ function validateRule(rule: unknown): CeoIssueMappingOverride {
   return {
     id: rule.id,
     ...(match !== undefined ? { match: [...match] as string[] } : {}),
+    ...(errorGroupKeys !== undefined ? { errorGroupKeys: [...errorGroupKeys] as string[] } : {}),
     ...(label !== undefined ? { label } : {}),
     ...(cause !== undefined ? { rootCause: cause } : {}),
     ...(action !== undefined ? { action } : {}),
   };
 }
 
-function readDefaultMappings(): CeoIssueMapping[] {
+export function resolveCeoMappingsPath(filePath?: string): string {
+  return filePath ? resolve(filePath) : resolve(__dirname, "../../ceo-report-mappings.json");
+}
+
+function readDefaultMappings(): NormalizedCeoIssueMapping[] {
   try {
-    const document: unknown = JSON.parse(readFileSync(resolve(__dirname, "../../ceo-report-mappings.json"), "utf8"));
+    const document: unknown = JSON.parse(readFileSync(resolveCeoMappingsPath(), "utf8"));
     if (!isRecord(document) || !Array.isArray(document.rules)) throw new Error("Invalid built-in CEO mappings");
     const rules = document.rules.map(validateRule);
     if (rules.some(rule => rule.enabled === false || !isComplete(rule)) || new Set(rules.map(rule => rule.id)).size !== rules.length) {
       throw new Error("Invalid built-in CEO mappings");
     }
-    return rules as CeoIssueMapping[];
+    return rules as NormalizedCeoIssueMapping[];
   } catch {
     throw new Error("Unable to load built-in CEO mappings");
   }
@@ -75,23 +98,51 @@ function readDefaultMappings(): CeoIssueMapping[] {
 
 export const defaultCeoMappings = readDefaultMappings();
 
-export function loadCeoMappings(filePath?: string): CeoIssueMapping[] {
-  const mappings = new Map(defaultCeoMappings.map(rule => [rule.id, { ...rule, match: [...rule.match] }]));
+export function loadCeoMappings(filePath?: string): NormalizedCeoIssueMapping[] {
+  const mappings = new Map(defaultCeoMappings.map(rule => [rule.id, {
+    ...rule, match: [...rule.match], ...(rule.errorGroupKeys ? { errorGroupKeys: [...rule.errorGroupKeys] } : {}),
+  }]));
   if (!filePath) return [...mappings.values()];
 
-  let document: unknown;
+  const resolvedPath = resolveCeoMappingsPath(filePath);
+  let fileSize: number;
   try {
-    document = JSON.parse(readFileSync(resolve(filePath), "utf8"));
+    fileSize = statSync(resolvedPath).size;
   } catch {
     throw new Error("Unable to load CEO mapping configuration");
   }
-  if (!isRecord(document) || !Array.isArray(document.rules) || document.rules.length > 200) {
+  if (fileSize > maxMappingFileBytes) {
+    throw new Error("CEO mapping configuration exceeds 1 MiB");
+  }
+  let content: string;
+  try {
+    content = readFileSync(resolvedPath, "utf8");
+  } catch {
+    throw new Error("Unable to load CEO mapping configuration");
+  }
+  if (Buffer.byteLength(content, "utf8") > maxMappingFileBytes) {
+    throw new Error("CEO mapping configuration exceeds 1 MiB");
+  }
+  let document: unknown;
+  try {
+    document = JSON.parse(content);
+  } catch {
+    throw new Error("Unable to load CEO mapping configuration");
+  }
+  if (!isRecord(document) || !Array.isArray(document.rules)) {
     throw new Error("Invalid CEO mapping configuration");
   }
 
   const seen = new Set<string>();
+  let literalMatchTerms = 0;
   for (const value of document.rules) {
     const rule = validateRule(value);
+    if (rule.errorGroupKeys === undefined) {
+      literalMatchTerms += rule.match?.length ?? 0;
+      if (literalMatchTerms > maxLiteralMatchTerms) {
+        throw new Error("CEO mapping configuration exceeds 10,000 literal match terms");
+      }
+    }
     if (seen.has(rule.id)) throw new Error("Invalid CEO mapping configuration");
     seen.add(rule.id);
     if (rule.enabled === false) {
@@ -104,7 +155,10 @@ export function loadCeoMappings(filePath?: string): CeoIssueMapping[] {
       ...existing,
       ...rule,
       match: [...(rule.match ?? existing?.match ?? [])],
-    } as CeoIssueMapping);
+      ...(rule.errorGroupKeys !== undefined
+        ? { errorGroupKeys: [...rule.errorGroupKeys] }
+        : existing?.errorGroupKeys ? { errorGroupKeys: [...existing.errorGroupKeys] } : {}),
+    } as NormalizedCeoIssueMapping);
   }
   return [...mappings.values()];
 }
@@ -114,7 +168,6 @@ type CardElement = Record<string, unknown>;
 
 interface ErrorName {
   name: string;
-  match: string;
 }
 
 interface IssueRow {
@@ -124,16 +177,19 @@ interface IssueRow {
   count: number;
 }
 
-interface IssueGroup extends IssueRow {
+export interface CeoReportGroup extends IssueRow {
   key: string;
-  uncategorized?: { error: string; matches: string[]; examples: string[]; sources: Set<string> };
+  uncategorized?: { error: string; examples: string[] };
 }
+
+type IssueGroup = CeoReportGroup;
 
 const notCategorized = "Not yet categorized";
 const reviewTestReport = "Review the detailed test report.";
 const reviewRunLog = "Review the test run log.";
 const missingMessage = "Failed without an error message";
 const missingMessageCause = "Unknown; no error message was reported.";
+const missingMessageKey = "missing:no-error-message";
 const runErrorExample = "(test run error)";
 
 const cleaner = (options: HealthDisplayOptions, webhookUrl?: string): CleanText =>
@@ -151,10 +207,12 @@ const clipText = (value: string, limit: number): string =>
   value.length <= limit ? value : `${clipUnits(value, limit - 1).trimEnd()}\u2026`;
 
 const firstLine = (text: string): string => text.split("\n").map(line => line.trim()).find(Boolean) ?? "";
+const meaningfulDiagnostic = (text: string): string =>
+  text.replace(/^\s*(?:[A-Za-z]*Error:\s*)+/i, "").trim();
 
 const playwrightCall = String.raw`(?:locator|page|frame|frameLocator|elementHandle|browserContext|browser|keyboard|mouse|apiRequestContext|request|response|route)\.\w+`;
 const leadingNoise = /^(?:\s|\w*Error:|[\u00B7\u2022\u2190-\u2BFF\uFE0F\u200D*:!>-]|[\uD83C-\uD83E][\uDC00-\uDFFF])+/;
-const stepPattern = new RegExp(String.raw`^(.{3,}?):\s+(?=${playwrightCall}|expect\(|Timeout \d|Timed out \d|\w*Error:|net::ERR_|Target page|Test timeout)`);
+const stepPattern = new RegExp(String.raw`^(.{3,}?):\s+(?=${playwrightCall}|expect(?:\.(?:soft|poll))?\(|Timeout \d|Timed out \d|\w*Error:|net::ERR_|Target page|Test timeout)`);
 const callPattern = new RegExp(String.raw`^(?:${playwrightCall}|expect(?:\.\w+)?)$`);
 const assertionNames = new Map([
   ["toBeVisible", "Expected page element was not visible"],
@@ -177,31 +235,27 @@ function timeoutName(method: string): string {
 }
 
 function plainName(text: string): ErrorName | undefined {
-  if (/^Test timeout of \d+ms exceeded/i.test(text)) return { name: "Test timed out", match: "test timeout of" };
+  if (/\bTest timeout of \d+ms exceeded/i.test(text)) return { name: "Test timed out" };
   const assertion = /expect(?:\.soft|\.poll)?\((\w+)\)\.(not\.)?(\w+)\(/.exec(text);
   if (assertion) {
-    const [fragment, subject, negation = "", matcher] = assertion;
+    const [, subject, negation = "", matcher] = assertion;
     const name = subject === "received" || subject === "value" ? "Value check failed"
       : assertionNames.get(negation + matcher) ?? `Check failed (${negation}${matcher})`;
-    return { name, match: fragment.toLowerCase() };
+    return { name };
   }
   const timeout = /^(locator|page|frame)\.(\w+): Timeout\b/.exec(text);
-  if (timeout) return { name: timeoutName(timeout[2]), match: `${timeout[1]}.${timeout[2]}: timeout`.toLowerCase() };
+  if (timeout) return { name: timeoutName(timeout[2]) };
   const network = /net::(ERR_[A-Z0-9_]+)/.exec(text);
-  if (network) return { name: `Page could not be reached (net::${network[1]})`, match: `net::${network[1]}`.toLowerCase() };
+  if (network) return { name: `Page could not be reached (net::${network[1]})` };
   const closed = /has been closed|target closed|browser has disconnected/i.exec(text);
-  if (closed) return { name: "Browser closed unexpectedly", match: closed[0].toLowerCase() };
-  if (/strict mode violation/i.test(text)) return { name: "More than one page element matched", match: "strict mode violation" };
+  if (closed) return { name: "Browser closed unexpectedly" };
+  if (/strict mode violation/i.test(text)) return { name: "More than one page element matched" };
   return undefined;
 }
 
 function describedName(text: string): ErrorName {
   const name = text.replace(/[\s.:;,]+$/, "") || text;
-  const lower = name.toLowerCase();
-  // A long digit-free fragment keeps matching when IDs, counts, or timeouts change between runs.
-  const fragment = lower.split(/\d+/).map(part => part.trim())
-    .reduce((longest, part) => part.length > longest.length ? part : longest, "");
-  return { name, match: clipUnits(fragment.length >= 12 ? fragment : lower, 200).trim() };
+  return { name };
 }
 
 function nameError(line: string): ErrorName {
@@ -239,7 +293,7 @@ function collectGroups(
   summary: HealthSummary,
   options: HealthDisplayOptions,
   context: HealthRunContext,
-  mappings: CeoIssueMapping[],
+  mappings: NormalizedCeoIssueMapping[],
   clean: CleanText
 ): IssueGroup[] {
   const groups = new Map<string, IssueGroup>();
@@ -249,34 +303,37 @@ function collectGroups(
     groups.set(key, group);
     return group;
   };
-  const categorize = (source: string, text: string, example: string, emptyMatch: string, fromTest: boolean): void => {
-    const mapping = mappings.find(rule => rule.match.some(term => source.includes(term.toLowerCase())));
+  const categorize = (source: string, text: string, example: string, fromTest: boolean): void => {
+    const rawLine = firstLine(text);
+    const normalizedText = meaningfulDiagnostic(text);
+    const line = firstLine(normalizedText);
+    const named = normalizedText ? nameError(line) : { name: missingMessage };
+    const hasMessage = Boolean(normalizedText);
+    const key = hasMessage
+      ? `error:${clipUnits(named.name.toLowerCase().replace(/\d+/g, "#").replace(/\s+/g, " "), 100)}`
+      : missingMessageKey;
+    const label = clipText(named.name, 100);
+    const mapping = mappings.find(rule => rule.errorGroupKeys !== undefined
+      ? rule.errorGroupKeys.includes(key)
+      : rule.match.some(term => source.includes(term.toLowerCase())));
     if (mapping) {
       addTo(`rule:${mapping.id}`, () => ({
-        label: clean(mapping.label, 160, false),
+        label: mapping.errorGroupKeys !== undefined && mapping.label === label
+          ? label : clean(mapping.label, 160, false),
         rootCause: clean(mapping.rootCause, 500, false),
         action: clean(mapping.action, 500, false),
       }));
       return;
     }
-    const line = firstLine(text);
-    const named = line ? nameError(line) : { name: missingMessage, match: emptyMatch };
-    const label = clipText(named.name, 100);
-    const hasMessage = Boolean(line);
-    const key = hasMessage
-      ? `error:${clipUnits(named.name.toLowerCase().replace(/\d+/g, "#").replace(/\s+/g, " "), 100)}`
-      : "error:missing";
     const group = addTo(key, () => ({
       label,
       rootCause: hasMessage ? notCategorized : missingMessageCause,
       action: reviewRunLog,
-      ...(hasMessage ? { uncategorized: { error: clipText(line, 300), matches: [], examples: [], sources: new Set<string>() } } : {}),
+      ...(hasMessage ? { uncategorized: { error: clipText(rawLine, 300), examples: [] } } : {}),
     }));
     if (fromTest) group.action = reviewTestReport;
     const details = group.uncategorized;
     if (!details) return;
-    details.sources.add(source);
-    if (named.match && details.matches.length < 50 && !details.matches.includes(named.match)) details.matches.push(named.match);
     if (details.examples.length < 3 && !details.examples.includes(example)) details.examples.push(example);
   };
 
@@ -293,13 +350,18 @@ function collectGroups(
     const label = testLabel(failure.test, options, clean);
     const error = failure.result?.errors?.[0];
     const diagnostic = clean(error?.message ?? error?.value ?? "", 1200, false);
-    categorize(failureSource(failure, label, diagnostic, clean, Boolean(firstLine(diagnostic))),
-      diagnostic, label, clipUnits(label.toLowerCase(), 200).trim(), true);
+    const hasMessage = Boolean(meaningfulDiagnostic(diagnostic));
+    categorize(failureSource(failure, label, hasMessage ? diagnostic : "", clean, hasMessage),
+      diagnostic, label, true);
   }
-  for (const error of context.errors) {
+  for (const [index, error] of context.errors.entries()) {
+    if (context.errorsHaveMessages?.[index] === false) {
+      categorize("", "", runErrorExample, false);
+      continue;
+    }
     // Stored runner errors are already sanitized and Markdown-escaped; unescape them instead of sanitizing twice.
     const text = context.errorsSanitized ? error.replace(/\\([\s\S])/g, "$1") : clean(error, 300, false);
-    categorize(text.toLowerCase(), text, runErrorExample, missingMessage.toLowerCase(), false);
+    categorize(meaningfulDiagnostic(text) ? text.toLowerCase() : "", text, runErrorExample, false);
   }
   const omitted = context.errorsOmitted ?? 0;
   if (omitted > 0) {
@@ -313,6 +375,34 @@ function collectGroups(
   }
   return [...groups.values()].sort((left, right) => right.count - left.count ||
     left.label.localeCompare(right.label, "en") || (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
+}
+
+export function collectCeoReportGroups(
+  summary: HealthSummary,
+  options: HealthDisplayOptions,
+  context: HealthRunContext,
+  mappings: CeoIssueMapping[],
+  webhookUrl?: string
+): CeoReportGroup[] {
+  return collectGroups(summary, options, context, normalizeMappings(mappings), cleaner(options, webhookUrl));
+}
+
+function normalizeMappings(mappings: CeoIssueMapping[]): NormalizedCeoIssueMapping[] {
+  return mappings.map(rule => {
+    const rootCause = rule.rootCause ?? rule.impact;
+    if (rootCause === undefined || (!rule.match && !rule.errorGroupKeys?.length) ||
+        (rule.match?.length === 0 && !rule.errorGroupKeys?.length)) {
+      throw new Error("Invalid CEO mapping configuration");
+    }
+    return {
+      id: rule.id,
+      match: [...(rule.match ?? [])],
+      ...(rule.errorGroupKeys ? { errorGroupKeys: [...rule.errorGroupKeys] } : {}),
+      label: rule.label,
+      rootCause,
+      action: rule.action,
+    };
+  });
 }
 
 function rowsFor(groups: IssueGroup[], listed: number): IssueRow[] {
@@ -360,7 +450,7 @@ function tableElements(rows: IssueRow[], visibleRows: number): CardElement[] {
   return [
     visible,
     { type: "Container", id: "ceo-more-rows", isVisible: false, spacing: "None", items: [table(rows.slice(visibleRows).map(row => groupRow(row)), false)] },
-    toggle("ceo-show-more", `Show all ${rows.length} error groups`, true),
+    toggle("ceo-show-more", `Show all ${rows.length} rows`, true),
     toggle("ceo-show-less", "Show fewer", false),
   ];
 }
@@ -456,10 +546,11 @@ export function buildCeoHealthMessage(
   options: CeoDisplayOptions,
   context: HealthRunContext,
   mappings: CeoIssueMapping[],
-  webhookUrl?: string
+  webhookUrl?: string,
+  collectedGroups?: CeoReportGroup[]
 ): string {
   const clean = cleaner(options, webhookUrl);
-  const groups = collectGroups(summary, options, context, mappings, clean);
+  const groups = collectedGroups ?? collectGroups(summary, options, context, normalizeMappings(mappings), clean);
   const overview = overviewEntries(summary, options, context, groups.length, clean);
   const results = resultActions(options, webhookUrl);
   const budget = options.maxPayloadBytes ?? 26000;
@@ -486,22 +577,23 @@ export function buildCeoHealthMessage(
 }
 
 const unmappedInstructions = "These error groups matched no CEO mapping rule. To categorize one, copy its rule into the rules array of your " +
-  "ceoMappingsFile, replace rootCause and action with the confirmed root cause and follow-up action, then append the rules " +
-  "in the listed order to the end of the rules array because the first matching rule wins. Combine related groups by merging " +
-  "their match strings. Failures without an error message get a separate row and are not listed here.";
+  "ceoMappingsFile and replace rootCause and action with the confirmed root cause and follow-up action. Generated rules use exact " +
+  "errorGroupKeys selectors, so appending them preserves separate groups; combine related groups by listing their keys in one rule. " +
+  "Existing rules with match strings retain substring matching and first-match precedence. Failures without an error message get a " +
+  "separate row and are not listed here.";
 
 export function buildCeoUnmappedReport(
   summary: HealthSummary,
   options: HealthDisplayOptions,
   context: HealthRunContext,
   mappings: CeoIssueMapping[],
-  webhookUrl?: string
+  webhookUrl?: string,
+  collectedGroups?: CeoReportGroup[]
 ): CeoUnmappedReport {
-  const groups = collectGroups(summary, options, context, mappings, cleaner(options, webhookUrl));
+  const groups = collectedGroups ?? collectGroups(summary, options, context, normalizeMappings(mappings), cleaner(options, webhookUrl));
   // Built-in ids stay reserved even when disabled, so a pasted stub never collides with an override entry.
-  const used = new Set([...defaultCeoMappings, ...mappings].map(rule => rule.id.toLowerCase()));
-  type UnmappedEntry = CeoUnmappedReport["uncategorized"][number] & { sources: string[] };
-  const uncategorized: UnmappedEntry[] = groups.flatMap(group => {
+  const used = new Set([...defaultCeoMappings, ...normalizeMappings(mappings)].map(rule => rule.id.toLowerCase()));
+  const uncategorized = groups.flatMap(group => {
     const details = group.uncategorized;
     if (!details) return [];
     const base = group.label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+/, "").slice(0, 60).replace(/-+$/, "") || "error";
@@ -514,49 +606,16 @@ export function buildCeoUnmappedReport(
       examples: details.examples,
       rule: {
         id,
-        match: details.matches.length ? details.matches : [clipUnits(group.label.toLowerCase(), 200)],
+        match: [],
+        errorGroupKeys: [group.key],
         label: group.label,
         rootCause: notCategorized,
         action: group.action,
       },
-      sources: [...details.sources],
     }];
   });
-  const termCount = uncategorized.reduce((total, entry) => total + entry.rule.match.length, 0);
-  const sourceCount = uncategorized.reduce((total, entry) => total + entry.sources.length, 0);
-  let ordered = uncategorized;
-  if (termCount * sourceCount <= 1_000_000) {
-    const blockers = uncategorized.map(() => 0);
-    const dependents = uncategorized.map(() => new Set<number>());
-    for (let target = 0; target < uncategorized.length; target += 1) {
-      const terms = uncategorized[target].rule.match;
-      for (let sourceIndex = 0; sourceIndex < uncategorized.length; sourceIndex += 1) {
-        if (sourceIndex === target || !terms.some(term =>
-          uncategorized[sourceIndex].sources.some(source => source.includes(term.toLowerCase())))) continue;
-        blockers[target] += 1;
-        dependents[sourceIndex].add(target);
-      }
-    }
-    const placed = new Set<number>();
-    ordered = [];
-    while (ordered.length < uncategorized.length) {
-      let next = -1;
-      for (let index = 0; index < uncategorized.length; index += 1) {
-        if (!placed.has(index) && blockers[index] === 0) {
-          next = index;
-          break;
-        }
-      }
-      if (next === -1) next = uncategorized.findIndex((_entry, index) => !placed.has(index));
-      placed.add(next);
-      ordered.push(uncategorized[next]);
-      for (const dependent of dependents[next]) {
-        if (!placed.has(dependent)) blockers[dependent] -= 1;
-      }
-    }
-  }
   return {
     instructions: unmappedInstructions,
-    uncategorized: ordered.map(({ sources: _sources, ...entry }) => entry),
+    uncategorized,
   };
 }
