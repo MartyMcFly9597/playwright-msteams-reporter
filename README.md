@@ -298,11 +298,14 @@ as one row, list their `errorGroupKeys` in a single rule and leave `match` as
 an empty array. On the next run, those failures use your wording and leave the
 file. The card and sidecar use the same classification for a run. The file is
 rewritten on every CEO run, including clean runs, so it lists only the latest
-run's uncategorized errors. Missing directories are created; if the mappings
-and sidecar paths resolve to the same file, the sidecar write is skipped and
-the card is still sent. Other write failures are logged and do not block the
-card. Missing-message failures have a separate row and are not listed in this
+run's uncategorized errors. Missing directories are created. If the sidecar
+refers to either the custom or bundled mappings, even through a symbolic link,
+linked directory, or hard link, the reporter skips the write without blocking
+the card. Other write failures are logged and do not block the card either.
+Missing-message failures have a separate row and are not listed in this
 file; a real diagnostic such as `Error: Missing` remains its own group.
+Application errors such as `Panel has been closed` also keep their own group;
+they are not reported as browser closures.
 
 Append copied rules after existing rules to preserve first-match precedence
 for substring rules. Exact selectors match only their listed group keys and

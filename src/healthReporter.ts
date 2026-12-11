@@ -1,4 +1,6 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import {
+  closeSync, constants, fstatSync, ftruncateSync, mkdirSync, openSync, realpathSync, statSync, writeFileSync,
+} from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { FullConfig, FullResult, Reporter, Suite, TestError } from "@playwright/test/reporter";
 import type { MsTeamsReporterOptions } from ".";
@@ -93,12 +95,30 @@ function validateOptions(options: HealthReporterOptions): void {
   validateResultsLink(options);
 }
 
-function pathsResolveToSameFile(left: string, right: string): boolean {
-  const resolvedLeft = resolve(left);
-  const resolvedRight = resolve(right);
-  return process.platform === "win32"
-    ? resolvedLeft.toLowerCase() === resolvedRight.toLowerCase()
-    : resolvedLeft === resolvedRight;
+function writeSidecarUnlessMappings(path: string, content: string, customMappings?: string): boolean {
+  const mappings = [resolveCeoMappingsPath()];
+  if (customMappings !== undefined) mappings.push(resolveCeoMappingsPath(customMappings));
+  mkdirSync(dirname(path), { recursive: true });
+  // Open without truncating, then verify and write through that same descriptor.
+  const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT);
+  try {
+    const output = fstatSync(fd, { bigint: true });
+    const collision = mappings.some(file => {
+      const input = statSync(file, { bigint: true });
+      if (output.ino && input.ino) return output.dev === input.dev && output.ino === input.ino;
+      // Without file IDs, a multiply-linked output cannot be distinguished safely by path alone.
+      if (output.nlink > 1) return true;
+      const source = realpathSync.native(file);
+      const destination = realpathSync.native(path);
+      return process.platform === "win32" ? source.toLowerCase() === destination.toLowerCase() : source === destination;
+    });
+    if (collision) return false;
+    ftruncateSync(fd);
+    writeFileSync(fd, content, "utf8");
+    return true;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** Sends a separate bounded health summary after a Playwright test run. */
@@ -197,14 +217,11 @@ export default class HealthReporter implements Reporter {
     const file = this.options.ceoUnmappedFile;
     if (this.options.reportType !== "ceo" || file === undefined) return;
     try {
-      if (pathsResolveToSameFile(resolveCeoMappingsPath(this.options.ceoMappingsFile), file)) {
-        console.error("Health reporter could not write the CEO uncategorized errors file because its path resolves to ceoMappingsFile.");
+      const report = buildCeoUnmappedReport(summary, this.options, context, this.ceoMappings, this.options.webhookUrl, groups);
+      if (!writeSidecarUnlessMappings(resolve(file), `${JSON.stringify(report, null, 2)}\n`, this.options.ceoMappingsFile)) {
+        console.error("Health reporter skipped the CEO uncategorized errors file because it may refer to a CEO mappings file.");
         return;
       }
-      const report = buildCeoUnmappedReport(summary, this.options, context, this.ceoMappings, this.options.webhookUrl, groups);
-      const path = resolve(file);
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, `${JSON.stringify(report, null, 2)}\n`, "utf8");
       const count = report.uncategorized.length;
       if (!this.options.quiet && count > 0) {
         console.log(`CEO report: ${count} uncategorized error group${count === 1 ? "" : "s"} written to ${file}`);

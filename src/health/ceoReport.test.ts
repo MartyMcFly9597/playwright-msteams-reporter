@@ -251,6 +251,21 @@ describe("CEO health report", () => {
     expect(groupRows(body)).toEqual([[`${expected} (1)`, rootCause, "Review the detailed test report."]]);
   });
 
+  it("keeps application closures separate from browser closures in generated rules", () => {
+    const messages = [
+      "Panel has been closed", "Page has been closed", "Context has been closed",
+      "locator.click: Target page, context or browser has been closed", "Protocol error: Target closed.",
+      "Browser has disconnected",
+    ];
+    const summary = summaryOf(...messages.map((message, index) => failure(`closure-${index}`, `Error: ${message}`)));
+    const report = buildCeoUnmappedReport(summary, {}, run(), []);
+
+    expect(report.uncategorized.map(({ count, rule }) => [rule.label, count, rule.errorGroupKeys])).toEqual([
+      ["Browser closed unexpectedly", 5, ["error:browser closed unexpectedly"]],
+      ["Panel has been closed", 1, ["error:panel has been closed"]],
+    ]);
+  });
+
   it.each(["Error:", "Error:   ", "TimeoutError: \t"])("treats a prefix-only diagnostic %j as missing", message => {
     const summary = summaryOf(failure("title", message));
     const body = buildCeoHealthMessage(summary, {}, run(), []);
@@ -609,5 +624,28 @@ describe("CEO health report", () => {
     withMappingsFile({ rules: report.uncategorized.map(entry => entry.rule) }, path => {
       expect(() => loadCeoMappings(path)).not.toThrow();
     });
+  });
+
+  it("allocates colliding starter IDs with a linear number of lookups, skipping reserved suffixes", () => {
+    const count = 128;
+    const summary = summaryOf(...Array.from({ length: count }, (_, index) =>
+      failure(`case-${index}`, String.fromCharCode(0x4e00 + index))));
+    const mappings = [{ id: "ERROR-3", match: ["unrelated"], label: "Other", rootCause: "Other.", action: "Review." }];
+    const context = run();
+    const groups = collectCeoReportGroups(summary, {}, context, mappings);
+    // Measure collision probes, not wall-clock time; don't include grouping or assertions.
+    const lookups = jest.spyOn(Set.prototype, "has");
+    let report;
+    let probes;
+    try {
+      report = buildCeoUnmappedReport(summary, {}, context, mappings, undefined, groups);
+      probes = lookups.mock.calls.length;
+    } finally {
+      lookups.mockRestore();
+    }
+
+    const ids = report.uncategorized.map(entry => entry.rule.id);
+    expect(ids).toEqual(["error", "error-2", ...Array.from({ length: count - 2 }, (_, index) => `error-${index + 4}`)]);
+    expect(probes).toBeLessThanOrEqual(3 * count);
   });
 });

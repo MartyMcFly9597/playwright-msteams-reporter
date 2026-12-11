@@ -1,7 +1,8 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FullConfig, FullResult, Suite } from "@playwright/test/reporter";
+import * as ceoReport from "./health/ceoReport";
 import HealthReporter from "./healthReporter";
 
 describe("optional health reporter", () => {
@@ -128,14 +129,27 @@ describe("optional health reporter", () => {
     });
   });
 
-  it("does not overwrite mappings when the sidecar path resolves to the same file", async () => {
+  it.each([
+    "same path", "hard link", "linked directory", ...(process.platform === "win32" ? [] : ["file symlink"]),
+  ])("does not overwrite mappings via a %s", async kind => {
     await withTempDir(async directory => {
-      const mappingsFile = join(directory, "rules.json");
-      const sidecarFile = join(directory, "nested", "..", "rules.json");
+      const source = join(directory, "config");
+      mkdirSync(source);
+      const mappingsFile = join(source, "rules.json");
       const original = JSON.stringify({ rules: [{
         id: "synthetic-rule", match: ["synthetic"], label: "Synthetic", rootCause: "Synthetic cause.", action: "Review.",
       }] });
       writeFileSync(mappingsFile, original);
+      let sidecarFile = mappingsFile;
+      if (kind === "linked directory") {
+        const alias = join(directory, "alias");
+        symlinkSync(source, alias, process.platform === "win32" ? "junction" : "dir");
+        sidecarFile = join(alias, "rules.json");
+      } else if (kind !== "same path") {
+        sidecarFile = join(directory, "sidecar.json");
+        if (kind === "hard link") linkSync(mappingsFile, sidecarFile);
+        else symlinkSync(mappingsFile, sidecarFile, "file");
+      }
       const reporter = new HealthReporter({
         webhookUrl, reportType: "ceo", ceoMappingsFile: mappingsFile, ceoUnmappedFile: sidecarFile, quiet: true,
       });
@@ -144,8 +158,28 @@ describe("optional health reporter", () => {
       await reporter.onEnd({ ...result, status: "failed" });
 
       expect(readFileSync(mappingsFile, "utf8")).toBe(original);
-      expect(console.error).toHaveBeenCalledWith(expect.stringContaining("path resolves to ceoMappingsFile"));
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining("may refer to a CEO mappings file"));
       expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("protects the bundled mappings even when custom mappings are configured", async () => {
+    await withTempDir(async directory => {
+      const bundled = join(directory, "bundled.json");
+      const custom = join(directory, "custom.json");
+      const original = '{"rules":[]}';
+      writeFileSync(bundled, original);
+      writeFileSync(custom, original);
+      // Use a disposable stand-in; a failing test must never write to the package's real mappings.
+      jest.spyOn(ceoReport, "resolveCeoMappingsPath").mockImplementation((path = bundled) => path);
+      const reporter = new HealthReporter({
+        webhookUrl, reportType: "ceo", ceoMappingsFile: custom, ceoUnmappedFile: bundled, quiet: true,
+      });
+      reporter.onBegin({} as FullConfig, suite("expected"));
+      await reporter.onEnd(result);
+
+      expect(readFileSync(bundled, "utf8")).toBe(original);
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining("may refer to a CEO mappings file"));
     });
   });
 

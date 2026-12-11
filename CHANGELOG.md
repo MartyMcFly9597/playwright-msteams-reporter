@@ -13,6 +13,8 @@ All notable changes to this project will be documented in this file.
 - Bound mapping files to 1 MiB and 10,000 literal match terms instead of limiting the rule count. Exact selectors do not consume the literal-match budget.
 - Keep missing or prefix-only diagnostics in their own fixed row, distinct from real messages such as `Error: Missing`; omit message-less groups from the starter-rule file and preserve the developer card's runner-error fallback.
 - Reuse one sanitized classification for the CEO card and sidecar, skip a sidecar write if it resolves to the mappings file, recognize soft/poll assertion steps and call-prefixed test timeouts, and describe the toggle's rendered rows accurately.
+- Protect both bundled and custom mappings from sidecar writes through filesystem links. Keep application closure messages out of the browser-closure group and its generated mapping rule.
+- Avoid rescanning assigned suffixes when many error groups generate the same starter-rule ID. Existing ID order and reserved names are unchanged.
 - Mapping rules use `rootCause` instead of `impact`. Existing files keep working because `impact` is still accepted as an alias, and the exported `CeoIssueMapping` type accepts either input form. `{count}` is also replaced in `action`.
 - `maxTests` now applies only to the developer card.
 - README: credit the upstream project and explain why this fork exists.

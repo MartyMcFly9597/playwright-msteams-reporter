@@ -247,8 +247,9 @@ function plainName(text: string): ErrorName | undefined {
   if (timeout) return { name: timeoutName(timeout[2]) };
   const network = /net::(ERR_[A-Z0-9_]+)/.exec(text);
   if (network) return { name: `Page could not be reached (net::${network[1]})` };
-  const closed = /has been closed|target closed|browser has disconnected/i.exec(text);
-  if (closed) return { name: "Browser closed unexpectedly" };
+  if (/\b(?:(?:page|context|browser(?:\s?context)?|target) has been closed|target closed|browser has disconnected)\b/i.test(text)) {
+    return { name: "Browser closed unexpectedly" };
+  }
   if (/strict mode violation/i.test(text)) return { name: "More than one page element matched" };
   return undefined;
 }
@@ -593,12 +594,17 @@ export function buildCeoUnmappedReport(
   const groups = collectedGroups ?? collectGroups(summary, options, context, normalizeMappings(mappings), cleaner(options, webhookUrl));
   // Built-in ids stay reserved even when disabled, so a pasted stub never collides with an override entry.
   const used = new Set([...defaultCeoMappings, ...normalizeMappings(mappings)].map(rule => rule.id.toLowerCase()));
+  const nextSuffix = new Map<string, number>();
   const uncategorized = groups.flatMap(group => {
     const details = group.uncategorized;
     if (!details) return [];
     const base = group.label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+/, "").slice(0, 60).replace(/-+$/, "") || "error";
     let id = base;
-    for (let suffix = 2; used.has(id); suffix += 1) id = `${base}-${suffix}`;
+    if (used.has(id)) {
+      let suffix = nextSuffix.get(base) ?? 2;
+      do { id = `${base}-${suffix++}`; } while (used.has(id));
+      nextSuffix.set(base, suffix);
+    }
     used.add(id);
     return [{
       count: group.count,
