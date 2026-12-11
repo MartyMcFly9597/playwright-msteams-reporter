@@ -166,9 +166,11 @@ const original: MsTeamsReporterOptions = { webhookUrlEnv: "PACKED_WEBHOOK", webh
 const health: HealthReporterOptions = { webhookUrlEnv: "PACKED_WEBHOOK", webhookType: "powerautomate" };
 const ceo: HealthReporterOptions = { reportType: "ceo", ceoMappingsFile: "./config/ceo-report-mappings.json" };
 const reportType: HealthReportType = "ceo";
-const mapping: CeoIssueMapping = { id: "service", match: ["service unavailable"], label: "Service", impact: "Affected {count} checks", action: "Investigate." };
+const mapping: CeoIssueMapping = { id: "service", match: ["service unavailable"], label: "Service", rootCause: "Affected {count} checks", action: "Investigate." };
+const legacyMapping: CeoIssueMapping = { id: "legacy-service", match: ["service unavailable"], label: "Service", impact: "Affected {count} checks", action: "Investigate." };
+const selectorMapping: CeoIssueMapping = { id: "selected-service", errorGroupKeys: ["error:service unavailable"], label: "Service", rootCause: "Affected {count} checks", action: "Investigate." };
 const capture: EnvSignalCaptureOptions = { includeHosts: ["app.acme.example"] };
-void [original, health, ceo, reportType, mapping, capture];
+void [original, health, ceo, reportType, mapping, legacyMapping, selectorMapping, capture];
 `);
   writeFileSync(path.join(tests, "types-esm-consumer.mts"), `
 import MsTeamsReporter, { type MsTeamsReporterOptions } from "@martymcfly9597/playwright-msteams-reporter";

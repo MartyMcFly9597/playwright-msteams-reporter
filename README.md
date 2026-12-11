@@ -6,6 +6,8 @@
 
 This reporter for Playwright allows you to send the test results to a Microsoft Teams channel and mention users on failure.
 
+This package is a fork of [estruyf/playwright-msteams-reporter](https://github.com/estruyf/playwright-msteams-reporter) by Elio Struyf. It was forked to add [supplementary health reports](#optional-test-run-health-report) that give details on test failures, posted alongside the original results card.
+
 Here you can see an example card for successful test results:
 
 ![Microsoft Teams card for successful test results](./assets/success.png)
@@ -161,23 +163,43 @@ receiving service may still display messages in a different order.
 The health reporter always sends the same Adaptive Card payload format; its
 `webhookType` option is validated for compatibility but does not change the card.
 
-#### CEO impact-and-actions report
+#### CEO error-group report
 
-The health reporter can also send a concise report for a leadership audience.
-It uses the live Playwright suite and results supplied to the reporter; it does
-not read or require the JSON reporter's output. `reportType` defaults to
-`"dev"`, preserving the existing health card. Set it to `"ceo"` to show a
-compact outcome line followed by up to three issue groups and their actions.
-Failures that do not match a configured issue are grouped by sanitized error
-text and labeled with an unconfirmed cause and a neutral review action.
+The health reporter can also send a one-table summary for a leadership
+audience. It uses the live Playwright suite and results supplied to the
+reporter; it does not read or require the JSON reporter's output. `reportType`
+defaults to `"dev"`, preserving the existing health card. Set it to `"ceo"` to
+show the title, a one-line outcome summary, and a table with one row per error
+group:
+
+| Error group | Root cause | Follow-up action |
+| --- | --- | --- |
+| Authentication/access issues (3) | Sign-in or access was denied (SSO, HTTP 401/403). | Review identity-provider and gateway access policies. |
+| Page element did not appear in time (2) | Not yet categorized | Review the detailed test report. |
+
+Each failed test and runner error is counted in one row, and rows are sorted
+by count. Failures that match a mapping rule use that rule's label, root cause,
+and follow-up action. Other failures are grouped under a short, plain-language
+name derived from the first line of the error, such as `Page element did not
+appear in time` for a `locator.waitFor` timeout, and are marked `Not yet
+categorized`. Unexpected passes get a separate row.
+
+The first `ceoVisibleRows` rows (default 7) are shown, and a **Show all N rows**
+button reveals the rest. If the card would exceed `maxPayloadBytes`, the
+smallest groups merge into an **Other errors** row; the toggle counts rendered
+rows, and the outcome totals still include every failure. `maxTests` applies
+only to the developer card.
 
 The package's starter rules are in [`ceo-report-mappings.json`](./ceo-report-mappings.json).
 An app can pass its own JSON file with `ceoMappingsFile`; its path is resolved
 from the Playwright process working directory. App rules with an existing `id`
 update only the supplied fields of that built-in rule, new IDs add rules, and `{ "id": "...", "enabled": false }`
-disables a built-in rule. Rules match case-insensitive literal substrings in
-the sanitized test title, error, and signal kinds. The first matching rule is
-used for each failed test. Use `{count}` in `impact` to insert the number of
+disables a built-in rule. Substring rules match case-insensitive literal text
+in the sanitized test title, error, signal kinds, or categories. The first
+matching rule is used for each failed test. Generated starter rules instead
+use exact `errorGroupKeys` selectors, which match only their normalized error
+group and avoid substring overlap. When `errorGroupKeys` is present, `match`
+is ignored. Use `{count}` in `rootCause` or `action` to insert the number of
 matched tests.
 
 For example, both styles can be posted independently after the standard result
@@ -195,6 +217,7 @@ reporter: [
     reportType: "ceo",
     environment: "QA",
     ceoMappingsFile: "./config/ceo-report-mappings.json",
+    ceoUnmappedFile: "./test-results/ceo-unmapped.json",
     linkToResultsUrl: process.env.RESULTS_URL,
   }],
 ]
@@ -212,7 +235,7 @@ rule by `id`, and disables a built-in rule:
       "id": "locked-test-account",
       "match": ["test account is locked", "account locked"],
       "label": "Locked test accounts",
-      "impact": "Sign-in checks blocked by a locked test account: {count}.",
+      "rootCause": "A locked test account blocked {count} sign-in checks.",
       "action": "Unlock or replace the affected test accounts."
     },
     { "id": "backend-error", "action": "Check the service dashboard and recent deployments." },
@@ -224,19 +247,71 @@ rule by `id`, and disables a built-in rule:
 | Field | New rule | Notes |
 | --- | --- | --- |
 | `id` | Required | Up to 80 letters, digits, `.`, `_`, or `-`, starting with a letter or digit. An existing built-in `id` updates only the supplied fields. |
-| `match` | Required | 1–50 case-insensitive literal substrings (up to 200 characters each) searched in the sanitized test title, error text, and signal kinds. |
-| `label` | Required | Issue-group heading (up to 160 characters). |
-| `impact` | Required | Up to 500 characters; `{count}` is replaced by the number of matched tests. |
-| `action` | Required | One concrete next step (up to 500 characters). |
+| `match` | Required for a new substring rule | Up to 50 case-insensitive literal substrings (up to 200 characters each). An empty array is allowed only with `errorGroupKeys`; may be omitted for exact-selector rules and built-in overrides when unchanged. |
+| `errorGroupKeys` | Optional | 1–50 exact normalized group keys (up to 200 characters each). A match does not use substring matching; list multiple keys to intentionally combine groups. |
+| `label` | Required | Error-group name shown in the first column (up to 160 characters). |
+| `rootCause` | Required | Why the matched tests failed (up to 500 characters); `{count}` is replaced by the number of matched tests. `impact`, the field name before 0.7.0, is still accepted as an alias. |
+| `action` | Required | One concrete follow-up action (up to 500 characters); `{count}` is replaced as in `rootCause`. |
 | `enabled` | Optional | `false` disables the built-in rule with that `id`. |
 
-To write a rule, copy a stable phrase from a real failure message or signal
-kind into `match`, avoiding volatile values such as IDs, timestamps, or amounts.
-Describe what is affected in `impact` and give one next step in `action`.
-Built-in rules are checked first (an override keeps its rule's position), then
-new rules in file order; the first match owns a failed test. A file can contain
-up to 200 rules. A disable entry for an unknown `id`, or a new rule missing a
-required field, fails reporter startup.
+To write a substring rule, copy a stable phrase from a failure message or
+signal kind into `match`, avoiding volatile values such as IDs or timestamps.
+Exact `errorGroupKeys` are preferred for generated starters. State the
+confirmed cause in `rootCause` and give one next step in `action`. Built-in
+rules are checked first (an override keeps its rule's position), then new
+rules in file order; the first matching rule owns a failed test. Mapping files
+are limited to 1 MiB and 10,000 literal substring terms; there is no fixed
+rule-count limit. Exact selectors do not use the literal-term budget. A disable
+entry for an unknown `id`, or a new rule missing a required field, fails
+reporter startup.
+
+##### Categorizing new errors
+
+Set `ceoUnmappedFile` to have each CEO run write the error groups that matched
+no rule to a JSON file, each with a ready-to-paste starter rule:
+
+```json
+{
+  "instructions": "These error groups matched no CEO mapping rule. ...",
+  "uncategorized": [
+    {
+      "count": 2,
+      "error": "Error: Failed to open settings",
+      "examples": ["Settings > opens the settings page", "Settings > saves changes"],
+      "rule": {
+        "id": "failed-to-open-settings",
+        "match": [],
+        "errorGroupKeys": ["error:failed to open settings"],
+        "label": "Failed to open settings",
+        "rootCause": "Not yet categorized",
+        "action": "Review the detailed test report."
+      }
+    }
+  ]
+}
+```
+
+To categorize a group, copy its `rule` into the `rules` array of your
+`ceoMappingsFile` and replace `rootCause` and `action` with the confirmed root
+cause and follow-up action; you can also rename `label`. To show related groups
+as one row, list their `errorGroupKeys` in a single rule and leave `match` as
+an empty array. On the next run, those failures use your wording and leave the
+file. The card and sidecar use the same classification for a run. The file is
+rewritten on every CEO run, including clean runs, so it lists only the latest
+run's uncategorized errors. Missing directories are created. If the sidecar
+refers to either the custom or bundled mappings, even through a symbolic link,
+linked directory, or hard link, the reporter skips the write without blocking
+the card. Other write failures are logged and do not block the card either.
+Missing-message failures have a separate row and are not listed in this
+file; a real diagnostic such as `Error: Missing` remains its own group.
+Application errors such as `Panel has been closed` also keep their own group;
+they are not reported as browser closures.
+
+Append copied rules after existing rules to preserve first-match precedence
+for substring rules. Exact selectors match only their listed group keys and
+do not depend on rule ordering relative to other generated selectors.
+Failures without a meaningful error message get their own row and are not
+included in this file.
 
 Keep mappings factual and action-oriented. Unmapped error text is sanitized
 before it is displayed, and the report does not send test details to an AI
@@ -406,7 +481,11 @@ Health reporter options:
 | `categories` | Built-in categories | Replaces, rather than merges with, the built-in taxonomy. `[]` disables all known-kind mappings; signals still count in `Other signals`. |
 | `errorPatternsFile` | Built-in patterns | Path to a JSON file `{ "errorPatterns": [...] }` that replaces the built-in failure-text patterns (see below). |
 | `title` / `environment` | `Test Run Health` / none | Card title and optional environment label. |
-| `maxTests` | `5` | Maximum failed-test detail groups (`0` to `100`); aggregate counts are not capped. |
+| `reportType` | `dev` | `dev` sends the developer card; `ceo` sends the [CEO error-group report](#ceo-error-group-report). |
+| `ceoMappingsFile` | Built-in rules | CEO report only. JSON file whose rules extend or override the built-in mappings. |
+| `ceoVisibleRows` | `7` | CEO report only. Error-group rows shown before the **Show all** button (`1` to `100`). |
+| `ceoUnmappedFile` | none | CEO report only. JSON file rewritten on each run with uncategorized error groups and starter rules. |
+| `maxTests` | `5` | Developer card only. Maximum failed-test detail groups (`0` to `100`); aggregate counts are not capped. |
 | `maxPayloadBytes` | `26000` | Complete serialized envelope limit (`4096` to `26000` UTF-8 bytes). Details are omitted deterministically before counts are changed. |
 | `testLabel` | Test title path | Optional function mapping a test to its displayed label. Invalid/throwing labels fall back to the title path. |
 | `sanitizeText` | Built-in sanitizer | Optional function applied after built-in sanitization and before output clipping. It receives the complete text for a detail, including newlines; its output is sanitized again. Throwing or non-string results omit that detail. |

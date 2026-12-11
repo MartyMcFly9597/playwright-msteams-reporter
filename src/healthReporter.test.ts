@@ -1,4 +1,8 @@
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { FullConfig, FullResult, Suite } from "@playwright/test/reporter";
+import * as ceoReport from "./health/ceoReport";
 import HealthReporter from "./healthReporter";
 
 describe("optional health reporter", () => {
@@ -15,7 +19,19 @@ describe("optional health reporter", () => {
     results: [{ status: outcome === "unexpected" ? "failed" : "passed",
       annotations: kinds.map(kind => ({ type: `env-signal:${kind}` })), errors: [] }],
   }] }) as unknown as Suite;
+  const failingSuite = (message: string) => ({ allTests: () => [{
+    id: "failing", titlePath: () => ["ACME", "failing"], outcome: () => "unexpected",
+    results: [{ status: "failed", annotations: [], errors: [{ message }] }],
+  }] }) as unknown as Suite;
   const result = { status: "passed", duration: 1000 } as FullResult;
+  const withTempDir = async (run: (directory: string) => Promise<void>) => {
+    const directory = mkdtempSync(join(tmpdir(), "health-reporter-"));
+    try {
+      await run(directory);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  };
 
   it.each(["msteams", "powerautomate"] as const)("sends a separate inconclusive failure report for %s", async (webhookType) => {
     const reporter = new HealthReporter({ webhookUrl, webhookType, quiet: true });
@@ -47,15 +63,162 @@ describe("optional health reporter", () => {
     expect(body).not.toContain("Next:");
   });
 
-  it("sends the concise CEO style from the live test results", async () => {
+  it("sends the CEO error-group table from the live test results", async () => {
     const reporter = new HealthReporter({ webhookUrl, reportType: "ceo", environment: "QA", title: "Smoke", quiet: true });
     reporter.onBegin({} as FullConfig, suite("unexpected", ["sso-auth"]));
     await reporter.onEnd({ ...result, status: "failed" });
-    const body = JSON.parse(jest.mocked(global.fetch).mock.calls[0][1]?.body as string);
-    const text = body.attachments[0].content.body.map((entry: { text: string }) => entry.text).join("\n");
-    expect(text).toContain("QA - Smoke");
-    expect(text).toContain("Authentication/access issues \\(1\\)");
-    expect(text).toContain("Review identity-provider and gateway access policies.");
+    const texts: string[] = [];
+    JSON.parse(jest.mocked(global.fetch).mock.calls[0][1]?.body as string, (key, value) => {
+      if (key === "text" && typeof value === "string") texts.push(value);
+      return value;
+    });
+    expect(texts).toContain("QA - Smoke");
+    expect(texts).toContain("Authentication/access issues \\(1\\)");
+    expect(texts).toContain("Review identity-provider and gateway access policies.");
+  });
+
+  it("rewrites the CEO uncategorized errors file on every run", async () => {
+    await withTempDir(async directory => {
+      const file = join(directory, "reports", "nested", "ceo-unmapped.json");
+      const reporter = new HealthReporter({ webhookUrl, reportType: "ceo", ceoUnmappedFile: file });
+      reporter.onBegin({} as FullConfig, failingSuite("Error: Failed to open settings"));
+      await reporter.onEnd({ ...result, status: "failed" });
+      const report = JSON.parse(readFileSync(file, "utf8"));
+      expect(report.instructions).toContain("ceoMappingsFile");
+      expect(report.uncategorized).toEqual([{
+        count: 1, error: "Error: Failed to open settings", examples: ["ACME > failing"],
+        rule: {
+          id: "failed-to-open-settings", match: [], errorGroupKeys: ["error:failed to open settings"], label: "Failed to open settings",
+          rootCause: "Not yet categorized", action: "Review the detailed test report.",
+        },
+      }]);
+      expect(console.log).toHaveBeenCalledWith(`CEO report: 1 uncategorized error group written to ${file}`);
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+
+      const clean = new HealthReporter({ webhookUrl, reportType: "ceo", ceoUnmappedFile: file, quiet: true });
+      clean.onBegin({} as FullConfig, suite("expected"));
+      await clean.onEnd(result);
+      expect(JSON.parse(readFileSync(file, "utf8")).uncategorized).toEqual([]);
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("uses one CEO classification for the card and uncategorized sidecar", async () => {
+    await withTempDir(async directory => {
+      let sanitizedDiagnostics = 0;
+      const file = join(directory, "ceo-unmapped.json");
+      const reporter = new HealthReporter({
+        webhookUrl, reportType: "ceo", ceoUnmappedFile: file, quiet: true,
+        sanitizeText: value => value === "Error: unstable"
+          ? `Failure ${++sanitizedDiagnostics}` : value,
+      });
+      reporter.onBegin({} as FullConfig, failingSuite("Error: unstable"));
+
+      await reporter.onEnd({ ...result, status: "failed" });
+
+      const sidecar = JSON.parse(readFileSync(file, "utf8"));
+      const card = JSON.parse(jest.mocked(global.fetch).mock.calls[0][1]?.body as string);
+      const texts: string[] = [];
+      JSON.stringify(card, (key, value) => {
+        if (key === "text" && typeof value === "string") texts.push(value);
+        return value;
+      });
+      expect(sidecar.uncategorized[0].rule.errorGroupKeys).toEqual(["error:failure #"]);
+      expect(texts).toContain("Failure 1 \\(1\\)");
+      expect(sanitizedDiagnostics).toBe(1);
+    });
+  });
+
+  it.each([
+    "same path", "hard link", "linked directory", ...(process.platform === "win32" ? [] : ["file symlink"]),
+  ])("does not overwrite mappings via a %s", async kind => {
+    await withTempDir(async directory => {
+      const source = join(directory, "config");
+      mkdirSync(source);
+      const mappingsFile = join(source, "rules.json");
+      const original = JSON.stringify({ rules: [{
+        id: "synthetic-rule", match: ["synthetic"], label: "Synthetic", rootCause: "Synthetic cause.", action: "Review.",
+      }] });
+      writeFileSync(mappingsFile, original);
+      let sidecarFile = mappingsFile;
+      if (kind === "linked directory") {
+        const alias = join(directory, "alias");
+        symlinkSync(source, alias, process.platform === "win32" ? "junction" : "dir");
+        sidecarFile = join(alias, "rules.json");
+      } else if (kind !== "same path") {
+        sidecarFile = join(directory, "sidecar.json");
+        if (kind === "hard link") linkSync(mappingsFile, sidecarFile);
+        else symlinkSync(mappingsFile, sidecarFile, "file");
+      }
+      const reporter = new HealthReporter({
+        webhookUrl, reportType: "ceo", ceoMappingsFile: mappingsFile, ceoUnmappedFile: sidecarFile, quiet: true,
+      });
+      reporter.onBegin({} as FullConfig, failingSuite("Error: Unmapped failure"));
+
+      await reporter.onEnd({ ...result, status: "failed" });
+
+      expect(readFileSync(mappingsFile, "utf8")).toBe(original);
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining("may refer to a CEO mappings file"));
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("protects the bundled mappings even when custom mappings are configured", async () => {
+    await withTempDir(async directory => {
+      const bundled = join(directory, "bundled.json");
+      const custom = join(directory, "custom.json");
+      const original = '{"rules":[]}';
+      writeFileSync(bundled, original);
+      writeFileSync(custom, original);
+      // Use a disposable stand-in; a failing test must never write to the package's real mappings.
+      jest.spyOn(ceoReport, "resolveCeoMappingsPath").mockImplementation((path = bundled) => path);
+      const reporter = new HealthReporter({
+        webhookUrl, reportType: "ceo", ceoMappingsFile: custom, ceoUnmappedFile: bundled, quiet: true,
+      });
+      reporter.onBegin({} as FullConfig, suite("expected"));
+      await reporter.onEnd(result);
+
+      expect(readFileSync(bundled, "utf8")).toBe(original);
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining("may refer to a CEO mappings file"));
+    });
+  });
+
+  it("classifies an empty onError as missing for CEO output and keeps the developer fallback", async () => {
+    await withTempDir(async directory => {
+      const file = join(directory, "ceo-unmapped.json");
+      const reporter = new HealthReporter({ webhookUrl, reportType: "ceo", ceoUnmappedFile: file, quiet: true });
+      reporter.onBegin({} as FullConfig, { allTests: () => [] } as unknown as Suite);
+      reporter.onError({});
+
+      await reporter.onEnd({ ...result, status: "failed" });
+
+      const card = String(jest.mocked(global.fetch).mock.calls[0][1]?.body);
+      expect(card).toContain("Failed without an error message");
+      expect(card).not.toContain("Runner error");
+      expect(JSON.parse(readFileSync(file, "utf8")).uncategorized).toEqual([]);
+
+      jest.mocked(global.fetch).mockClear();
+      const developer = new HealthReporter({ webhookUrl, quiet: true });
+      developer.onBegin({} as FullConfig, { allTests: () => [] } as unknown as Suite);
+      developer.onError({});
+      await developer.onEnd({ ...result, status: "failed" });
+
+      expect(String(jest.mocked(global.fetch).mock.calls[0][1]?.body)).toContain("Runner error: Runner error");
+    });
+  });
+
+  it("still sends the CEO card when the uncategorized errors file cannot be written", async () => {
+    await withTempDir(async directory => {
+      const blocker = join(directory, "blocker");
+      writeFileSync(blocker, "");
+      const reporter = new HealthReporter({
+        webhookUrl, reportType: "ceo", ceoUnmappedFile: join(blocker, "ceo-unmapped.json"), quiet: true,
+      });
+      reporter.onBegin({} as FullConfig, failingSuite("Error: Failed to open settings"));
+      await reporter.onEnd({ ...result, status: "failed" });
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining("could not write the CEO uncategorized errors file"));
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("reports signal evidence on the final successful flaky attempt", async () => {
@@ -208,6 +371,8 @@ describe("optional health reporter", () => {
 
   it.each([
     { annotationPrefix: "" }, { reportType: "executive" }, { ceoMappingsFile: 5 },
+    { ceoUnmappedFile: 5 }, { ceoUnmappedFile: " " },
+    { ceoVisibleRows: 0 }, { ceoVisibleRows: 1.5 }, { ceoVisibleRows: 101 },
     { maxTests: -1 }, { maxTests: 1.5 }, { maxPayloadBytes: 4095 },
     { maxPayloadBytes: 26001 }, { resultsLinkPolicy: "unknown" }, { webhookType: "unknown" },
   ])("rejects invalid options without echoing values", (options) => {

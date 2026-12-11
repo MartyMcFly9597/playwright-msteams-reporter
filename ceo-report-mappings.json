@@ -4,21 +4,21 @@
       "id": "authentication-access",
       "match": ["sso-auth", "http-auth", "403 forbidden", "401 unauthorized"],
       "label": "Authentication/access issues",
-      "impact": "Authentication or access issues affected {count} checks.",
+      "rootCause": "Sign-in or access was denied (SSO, HTTP 401/403).",
       "action": "Review identity-provider and gateway access policies."
     },
     {
       "id": "backend-error",
       "match": ["http 500", "returned 500", "internal server error", "http-5xx"],
       "label": "Backend service errors",
-      "impact": "Checks encountered a backend error: {count}.",
+      "rootCause": "A backend service returned a server error (HTTP 5xx).",
       "action": "Review service health and recent deployments."
     },
     {
       "id": "test-script-data",
       "match": ["test data issue", "test script issue"],
       "label": "Test script or data",
-      "impact": "Checks were affected by a test script or data issue: {count}.",
+      "rootCause": "A test script or test data problem was reported.",
       "action": "Review the affected test scripts and test data."
     }
   ]
